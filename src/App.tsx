@@ -1,0 +1,305 @@
+import React, { useState } from 'react';
+import {
+  LayoutDashboard,
+  ArrowLeftRight,
+  PieChart,
+  BarChart3,
+  Repeat,
+  Target,
+  BookOpen,
+  Calendar,
+  FileText,
+  Settings,
+  Plus,
+  Menu,
+  X,
+  Eye,
+  EyeOff,
+  Sun,
+  Moon,
+  LogOut,
+} from 'lucide-react';
+import { AnimatePresence, motion } from 'motion/react';
+import type { NavigationView, Transaction, TransactionType } from './types/finance';
+import { FinanceProvider, useFinance } from './context/FinanceContext';
+import { AuthView } from './components/AuthView';
+import { DashboardView } from './components/DashboardView';
+import { TransactionsView } from './components/TransactionsView';
+import { BudgetsView } from './components/BudgetsView';
+import { AnalyticsView } from './components/AnalyticsView';
+import { SubscriptionsView } from './components/SubscriptionsView';
+import { GoalsView } from './components/GoalsView';
+import { JournalView } from './components/JournalView';
+import { CalendarView } from './components/CalendarView';
+import { ReportsView } from './components/ReportsView';
+import { SettingsView } from './components/SettingsView';
+import { TransactionModal } from './components/TransactionModal';
+
+const NAV_ITEMS: { id: NavigationView; label: string; icon: React.ComponentType<{ className?: string }> }[] = [
+  { id: 'dashboard', label: 'Dashboard', icon: LayoutDashboard },
+  { id: 'transactions', label: 'Transactions', icon: ArrowLeftRight },
+  { id: 'budgets', label: 'Budgets', icon: PieChart },
+  { id: 'analytics', label: 'Analytics', icon: BarChart3 },
+  { id: 'subscriptions', label: 'Bills & Subscriptions', icon: Repeat },
+  { id: 'goals', label: 'Goals & Savings', icon: Target },
+  { id: 'journal', label: 'Activity Journal', icon: BookOpen },
+  { id: 'calendar', label: 'Calendar', icon: Calendar },
+  { id: 'reports', label: 'Reports', icon: FileText },
+  { id: 'settings', label: 'Settings', icon: Settings },
+];
+
+function WorkspaceShell() {
+  const { account, workspace, isLoading, updateSettings, signOut } = useFinance();
+  const [activeView, setActiveView] = useState<NavigationView>('dashboard');
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+
+  const [txModalOpen, setTxModalOpen] = useState(false);
+  const [editingTx, setEditingTx] = useState<Transaction | null>(null);
+  const [txDefaultDate, setTxDefaultDate] = useState<string | undefined>(undefined);
+  const [txDefaultType, setTxDefaultType] = useState<TransactionType>('expense');
+
+  if (isLoading) {
+    return (
+      <div className="min-h-screen bg-[#F8F8F6] dark:bg-[#111110] flex items-center justify-center">
+        <div className="text-sm text-[#78716C] dark:text-[#A8A29E]">Loading workspace...</div>
+      </div>
+    );
+  }
+
+  if (!account || !workspace) {
+    return <AuthView />;
+  }
+
+  const openAddTransaction = (defaultType: TransactionType = 'expense', dateIso?: string) => {
+    setEditingTx(null);
+    setTxDefaultType(defaultType);
+    setTxDefaultDate(dateIso);
+    setTxModalOpen(true);
+  };
+
+  const openEditTransaction = (tx: Transaction) => {
+    setEditingTx(tx);
+    setTxDefaultType(tx.type);
+    setTxDefaultDate(tx.date);
+    setTxModalOpen(true);
+  };
+
+  const handleNavClick = (id: NavigationView) => {
+    setActiveView(id);
+    setMobileMenuOpen(false);
+  };
+
+  const activeNavLabel = NAV_ITEMS.find((n) => n.id === activeView)?.label ?? 'Dashboard';
+
+  const sidebarContent = (
+    <div className="flex flex-col h-full">
+      <div className="px-6 h-16 flex items-center justify-between border-b border-[#E7E5E0] dark:border-[#2A2A27]">
+        <span className="font-display text-lg font-semibold tracking-tight text-[#1C1917] dark:text-[#F5F5F0]">
+          Alder
+        </span>
+        <button
+          type="button"
+          onClick={() => setMobileMenuOpen(false)}
+          aria-label="Close navigation menu"
+          className="lg:hidden p-1.5 rounded-lg text-[#78716C] hover:text-[#1C1917] dark:hover:text-[#F5F5F0]"
+        >
+          <X className="w-4 h-4" />
+        </button>
+      </div>
+
+      <nav aria-label="Main navigation" className="flex-1 px-3 py-4 space-y-0.5 overflow-y-auto">
+        {NAV_ITEMS.map((item) => {
+          const Icon = item.icon;
+          const active = activeView === item.id;
+          return (
+            <button
+              key={item.id}
+              type="button"
+              onClick={() => handleNavClick(item.id)}
+              aria-current={active ? 'page' : undefined}
+              className={`w-full flex items-center gap-3 px-3 py-2.5 rounded-lg text-sm font-medium transition-colors whitespace-nowrap ${
+                active
+                  ? 'bg-[#ECEAE4] dark:bg-[#262623] text-[#1C1917] dark:text-[#F5F5F0]'
+                  : 'text-[#57534E] dark:text-[#A8A29E] hover:bg-[#F5F5F4] dark:hover:bg-[#1F1F1C] hover:text-[#1C1917] dark:hover:text-[#F5F5F0]'
+              }`}
+            >
+              <Icon className="w-4 h-4 shrink-0" aria-hidden="true" />
+              <span className="truncate">{item.label}</span>
+            </button>
+          );
+        })}
+      </nav>
+
+      {/* Sidebar Account Footer */}
+      <div className="p-4 border-t border-[#E7E5E0] dark:border-[#2A2A27] space-y-3">
+        <div className="flex items-center justify-between px-1">
+          <div className="min-w-0">
+            <p className="text-xs font-semibold text-[#1C1917] dark:text-[#F5F5F0] truncate">
+              {workspace.profile.name}
+            </p>
+            <p className="text-[11px] text-[#78716C] dark:text-[#A8A29E] truncate">
+              {workspace.profile.email}
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={signOut}
+            aria-label="Sign out"
+            title="Sign out"
+            className="p-2 rounded-lg text-[#78716C] hover:text-[#1C1917] dark:hover:text-[#F5F5F0] hover:bg-[#F5F5F4] dark:hover:bg-[#242420]"
+          >
+            <LogOut className="w-4 h-4" />
+          </button>
+        </div>
+
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={() =>
+              updateSettings({ theme: workspace.settings.theme === 'dark' ? 'light' : 'dark' })
+            }
+            aria-label="Toggle color theme"
+            className="flex-1 py-1.5 px-2.5 text-xs font-medium rounded-lg border border-[#E7E5E0] dark:border-[#2A2A27] text-[#57534E] dark:text-[#A8A29E] hover:text-[#1C1917] dark:hover:text-[#F5F5F0] flex items-center justify-center gap-1.5"
+          >
+            {workspace.settings.theme === 'dark' ? (
+              <>
+                <Sun className="w-3.5 h-3.5" aria-hidden="true" />
+                <span>Light</span>
+              </>
+            ) : (
+              <>
+                <Moon className="w-3.5 h-3.5" aria-hidden="true" />
+                <span>Dark</span>
+              </>
+            )}
+          </button>
+          <button
+            type="button"
+            onClick={() => updateSettings({ hideBalances: !workspace.settings.hideBalances })}
+            aria-label={workspace.settings.hideBalances ? 'Show balances' : 'Hide balances'}
+            aria-pressed={workspace.settings.hideBalances}
+            className="flex-1 py-1.5 px-2.5 text-xs font-medium rounded-lg border border-[#E7E5E0] dark:border-[#2A2A27] text-[#57534E] dark:text-[#A8A29E] hover:text-[#1C1917] dark:hover:text-[#F5F5F0] flex items-center justify-center gap-1.5"
+          >
+            {workspace.settings.hideBalances ? (
+              <>
+                <EyeOff className="w-3.5 h-3.5" aria-hidden="true" />
+                <span>Hidden</span>
+              </>
+            ) : (
+              <>
+                <Eye className="w-3.5 h-3.5" aria-hidden="true" />
+                <span>Visible</span>
+              </>
+            )}
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+
+  return (
+    <div className="min-h-screen bg-[#F8F8F6] dark:bg-[#111110] text-[#1C1917] dark:text-[#F5F5F0] flex">
+      {/* Desktop Sidebar */}
+      <aside className="hidden lg:block w-[248px] shrink-0 bg-white dark:bg-[#161614] border-r border-[#E7E5E0] dark:border-[#2A2A27] sticky top-0 h-screen">
+        {sidebarContent}
+      </aside>
+
+      {/* Mobile Drawer */}
+      {mobileMenuOpen && (
+        <div className="fixed inset-0 z-40 lg:hidden flex">
+          <div
+            className="fixed inset-0 bg-black/45"
+            onClick={() => setMobileMenuOpen(false)}
+            aria-hidden="true"
+          />
+          <aside className="relative z-10 w-[264px] max-w-[82vw] bg-white dark:bg-[#161614] border-r border-[#E7E5E0] dark:border-[#2A2A27] h-full shadow-xl">
+            {sidebarContent}
+          </aside>
+        </div>
+      )}
+
+      {/* Main Content Area */}
+      <div className="flex-1 min-w-0 flex flex-col">
+        {/* Clean Top Header Bar */}
+        <header className="sticky top-0 z-20 h-14 sm:h-16 px-4 sm:px-8 bg-[#F8F8F6]/90 dark:bg-[#111110]/90 backdrop-blur-md border-b border-[#E7E5E0] dark:border-[#2A2A27] flex items-center justify-between gap-4">
+          <div className="flex items-center gap-3 min-w-0">
+            <button
+              type="button"
+              onClick={() => setMobileMenuOpen(true)}
+              aria-label="Open navigation menu"
+              className="lg:hidden p-2 -ml-1 rounded-lg text-[#57534E] dark:text-[#A8A29E] hover:bg-[#ECEAE4] dark:hover:bg-[#242420]"
+            >
+              <Menu className="w-5 h-5" />
+            </button>
+            <h1 className="text-sm sm:text-base font-semibold text-[#1C1917] dark:text-[#F5F5F0] truncate">
+              {activeNavLabel}
+            </h1>
+          </div>
+
+          <button
+            type="button"
+            onClick={() => openAddTransaction('expense')}
+            className="px-3.5 py-2 text-xs font-medium rounded-lg bg-[#1C1917] dark:bg-[#F5F5F0] text-white dark:text-[#111110] hover:bg-[#292524] dark:hover:bg-[#E7E5E0] transition-colors flex items-center gap-1.5 whitespace-nowrap shrink-0"
+          >
+            <Plus className="w-3.5 h-3.5" aria-hidden="true" />
+            <span>Add Transaction</span>
+          </button>
+        </header>
+
+        {/* Active View Viewport */}
+        <main className="flex-1 w-full max-w-[1280px] mx-auto px-4 sm:px-8 py-6 sm:py-8">
+          <AnimatePresence mode="wait">
+            <motion.div
+              key={activeView}
+              initial={{ opacity: 0, y: 6 }}
+              animate={{ opacity: 1, y: 0 }}
+              exit={{ opacity: 0, y: -4 }}
+              transition={{ duration: 0.16, ease: [0.16, 1, 0.3, 1] }}
+            >
+              {activeView === 'dashboard' && (
+                <DashboardView
+                  onNavigate={handleNavClick}
+                  onAddTransaction={() => openAddTransaction('expense')}
+                />
+              )}
+              {activeView === 'transactions' && (
+                <TransactionsView
+                  onAddTransaction={(t) => openAddTransaction(t ?? 'expense')}
+                  onEditTransaction={openEditTransaction}
+                />
+              )}
+              {activeView === 'budgets' && <BudgetsView />}
+              {activeView === 'analytics' && <AnalyticsView />}
+              {activeView === 'subscriptions' && <SubscriptionsView />}
+              {activeView === 'goals' && <GoalsView />}
+              {activeView === 'journal' && <JournalView />}
+              {activeView === 'calendar' && (
+                <CalendarView
+                  onAddTransactionForDate={(dateIso) => openAddTransaction('expense', dateIso)}
+                />
+              )}
+              {activeView === 'reports' && <ReportsView />}
+              {activeView === 'settings' && <SettingsView />}
+            </motion.div>
+          </AnimatePresence>
+        </main>
+      </div>
+
+      <TransactionModal
+        open={txModalOpen}
+        onClose={() => setTxModalOpen(false)}
+        editingTransaction={editingTx}
+        defaultDate={txDefaultDate}
+        defaultType={txDefaultType}
+      />
+    </div>
+  );
+}
+
+export default function App() {
+  return (
+    <FinanceProvider>
+      <WorkspaceShell />
+    </FinanceProvider>
+  );
+}
