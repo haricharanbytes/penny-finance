@@ -1,8 +1,9 @@
-import React, { useRef, useState } from 'react';
-import { Check, CheckCircle2, Download, Pencil, Plus, Trash2, Upload, Shield, LogOut, X } from 'lucide-react';
+import React, { useEffect, useRef, useState } from 'react';
+import { Check, CheckCircle2, Copy, Download, GitMerge, HardDrive, Pencil, Plus, RefreshCw, Trash2, Upload, Shield, LogOut, X } from 'lucide-react';
 import type { TransactionType } from '../types/finance';
 import { useFinance } from '../context/FinanceContext';
 import { getTodayIstIso, validateWorkspaceImport } from '../utils/finance';
+import { decodeTransferSnapshot, encodeTransferSnapshot } from '../utils/localPersistence';
 
 const SWATCH_COLORS = ['#44403C', '#15803D', '#0F766E', '#0369A1', '#4F46E5', '#6D28D9', '#B45309', '#BE185D'];
 
@@ -19,9 +20,11 @@ export function SettingsView() {
     clearAllWorkspaceData,
     changePassword,
     signOut,
+    syncNow,
   } = useFinance();
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const mergeFileInputRef = useRef<HTMLInputElement | null>(null);
 
   const [name, setName] = useState(workspace?.profile.name ?? '');
   const [email, setEmail] = useState(workspace?.profile.email ?? '');
@@ -42,7 +45,22 @@ export function SettingsView() {
   const [currentPw, setCurrentPw] = useState('');
   const [newPw, setNewPw] = useState('');
   const [pwSubmitting, setPwSubmitting] = useState(false);
+  const [syncing, setSyncing] = useState(false);
   const [confirmClear, setConfirmClear] = useState(false);
+  const [showTransferPanel, setShowTransferPanel] = useState(false);
+  const [transferInput, setTransferInput] = useState('');
+
+  // Keep local profile form inputs in sync when updated from another device
+  useEffect(() => {
+    if (!workspace) return;
+    setName(workspace.profile.name);
+    setEmail(workspace.profile.email);
+    setIncomeTarget(String(workspace.profile.monthlyIncomeTarget));
+  }, [
+    workspace?.profile.name,
+    workspace?.profile.email,
+    workspace?.profile.monthlyIncomeTarget,
+  ]);
 
   if (!workspace || !authStatus) return null;
 
@@ -100,7 +118,10 @@ export function SettingsView() {
     showNotice('Downloaded complete JSON workspace backup.');
   };
 
-  const handleImportBackup = async (e: React.ChangeEvent<HTMLInputElement>) => {
+  const handleImportBackup = async (
+    e: React.ChangeEvent<HTMLInputElement>,
+    mode: 'replace' | 'merge'
+  ) => {
     const file = e.target.files?.[0];
     if (!file) return;
     try {
@@ -110,16 +131,54 @@ export function SettingsView() {
         setErrorMsg('Invalid backup file format. Please select a valid Alder JSON export.');
         return;
       }
-      importWorkspace(parsed);
-      setName(parsed.profile.name);
-      setEmail(parsed.profile.email);
-      setIncomeTarget(String(parsed.profile.monthlyIncomeTarget));
-      showNotice('Workspace restored successfully from backup.');
+      const ok = await importWorkspace(parsed, mode);
+      if (!ok) {
+        setErrorMsg('Could not restore backup. Please try again.');
+        return;
+      }
+      if (mode === 'replace') {
+        setName(parsed.profile.name);
+        setEmail(parsed.profile.email);
+        setIncomeTarget(String(parsed.profile.monthlyIncomeTarget));
+        showNotice('Workspace replaced from backup and saved locally across devices.');
+      } else {
+        showNotice('Device backup merged cleanly without duplicating existing records.');
+      }
     } catch {
       setErrorMsg('Could not read the selected JSON file.');
     } finally {
       e.target.value = '';
     }
+  };
+
+  const handleCopyTransferCode = async () => {
+    try {
+      const code = encodeTransferSnapshot(workspace);
+      await navigator.clipboard.writeText(code);
+      showNotice('Copied portable device transfer code to clipboard.');
+    } catch {
+      setErrorMsg('Unable to copy automatically. Use Export JSON Backup instead.');
+    }
+  };
+
+  const handleApplyTransferCode = async (mode: 'merge' | 'replace') => {
+    const decoded = decodeTransferSnapshot(transferInput);
+    if (!decoded) {
+      setErrorMsg('Invalid transfer code or JSON snapshot. Paste an ALDER1 code or JSON backup.');
+      return;
+    }
+    const ok = await importWorkspace(decoded, mode);
+    if (!ok) {
+      setErrorMsg('Could not apply device snapshot.');
+      return;
+    }
+    setTransferInput('');
+    setShowTransferPanel(false);
+    showNotice(
+      mode === 'merge'
+        ? 'Merged records from device transfer snapshot cleanly.'
+        : 'Replaced ledger from device transfer snapshot.'
+    );
   };
 
   const handlePasswordChange = async (e: React.FormEvent) => {
@@ -536,18 +595,42 @@ export function SettingsView() {
         )}
       </section>
 
-      {/* Data Backup & Controls */}
-      <section className="p-6 rounded-xl bg-white dark:bg-[#1A1A18] border border-[#E7E5E0] dark:border-[#2A2A27] space-y-4">
-        <div>
-          <h3 className="text-base font-semibold text-[#1C1917] dark:text-[#F5F5F0]">
-            Data Backup & Account Controls
-          </h3>
-          <p className="text-xs text-[#78716C] dark:text-[#A8A29E] mt-0.5">
-            Export a full JSON snapshot of your private ledger, restore from a previous backup, or reset data.
-          </p>
+      {/* Local Storage & Cross-Device Backup */}
+      <section className="p-6 rounded-xl bg-white dark:bg-[#1A1A18] border border-[#E7E5E0] dark:border-[#2A2A27] space-y-5">
+        <div className="flex items-start justify-between gap-3">
+          <div>
+            <div className="flex items-center gap-2">
+              <HardDrive className="w-4 h-4 text-[#57534E] dark:text-[#A8A29E]" aria-hidden="true" />
+              <h3 className="text-base font-semibold text-[#1C1917] dark:text-[#F5F5F0]">
+                Local Storage & Cross-Device Persistence
+              </h3>
+            </div>
+            <p className="text-xs text-[#78716C] dark:text-[#A8A29E] mt-1">
+              Your ledger is saved locally on this device (IndexedDB) and automatically synced with your other signed-in devices. Use Merge Backup or Transfer Code to move data directly between devices without any cloud account.
+            </p>
+          </div>
         </div>
 
-        <div className="flex flex-wrap items-center gap-3">
+        <div className="flex flex-wrap items-center gap-2.5">
+          <button
+            type="button"
+            disabled={syncing}
+            onClick={async () => {
+              setSyncing(true);
+              const ok = await syncNow();
+              setSyncing(false);
+              if (ok) {
+                showNotice('Ledger synced with the latest data across your devices.');
+              } else {
+                setErrorMsg('Unable to reach server right now. Data remains saved locally on this device.');
+              }
+            }}
+            className="px-3.5 py-2 text-xs font-medium rounded-lg border border-[#D6D3D1] dark:border-[#333330] text-[#1C1917] dark:text-[#F5F5F0] hover:bg-[#F5F5F4] dark:hover:bg-[#242420] flex items-center gap-1.5 disabled:opacity-50"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${syncing ? 'animate-spin' : ''}`} aria-hidden="true" />
+            <span>{syncing ? 'Syncing...' : 'Sync Now'}</span>
+          </button>
+
           <button
             type="button"
             onClick={handleExportBackup}
@@ -559,20 +642,98 @@ export function SettingsView() {
 
           <button
             type="button"
+            onClick={() => mergeFileInputRef.current?.click()}
+            className="px-3.5 py-2 text-xs font-medium rounded-lg bg-[#1C1917] dark:bg-[#F5F5F0] text-white dark:text-[#111110] hover:opacity-90 flex items-center gap-1.5"
+          >
+            <GitMerge className="w-3.5 h-3.5" aria-hidden="true" />
+            <span>Merge Device Backup</span>
+          </button>
+          <input
+            ref={mergeFileInputRef}
+            type="file"
+            accept="application/json"
+            onChange={(e) => void handleImportBackup(e, 'merge')}
+            className="hidden"
+          />
+
+          <button
+            type="button"
             onClick={() => fileInputRef.current?.click()}
             className="px-3.5 py-2 text-xs font-medium rounded-lg border border-[#D6D3D1] dark:border-[#333330] text-[#1C1917] dark:text-[#F5F5F0] hover:bg-[#F5F5F4] dark:hover:bg-[#242420] flex items-center gap-1.5"
           >
             <Upload className="w-3.5 h-3.5" aria-hidden="true" />
-            <span>Import JSON Backup</span>
+            <span>Replace from Backup</span>
           </button>
           <input
             ref={fileInputRef}
             type="file"
             accept="application/json"
-            onChange={handleImportBackup}
+            onChange={(e) => void handleImportBackup(e, 'replace')}
             className="hidden"
           />
 
+          <button
+            type="button"
+            onClick={() => setShowTransferPanel((v) => !v)}
+            aria-expanded={showTransferPanel}
+            className="px-3.5 py-2 text-xs font-medium rounded-lg border border-[#D6D3D1] dark:border-[#333330] text-[#1C1917] dark:text-[#F5F5F0] hover:bg-[#F5F5F4] dark:hover:bg-[#242420] flex items-center gap-1.5"
+          >
+            <Copy className="w-3.5 h-3.5" aria-hidden="true" />
+            <span>Device Transfer Code</span>
+          </button>
+        </div>
+
+        {showTransferPanel && (
+          <div className="p-4 rounded-xl bg-[#FAF9F6] dark:bg-[#141413] border border-[#E7E5E0] dark:border-[#2A2A27] space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <p className="text-xs font-medium text-[#1C1917] dark:text-[#F5F5F0]">
+                Direct Device-to-Device Snapshot Transfer
+              </p>
+              <button
+                type="button"
+                onClick={() => void handleCopyTransferCode()}
+                className="px-3 py-1.5 text-xs font-medium rounded-lg border border-[#D6D3D1] dark:border-[#333330] text-[#1C1917] dark:text-[#F5F5F0] hover:bg-white dark:hover:bg-[#1A1A18] flex items-center gap-1.5"
+              >
+                <Copy className="w-3.5 h-3.5" aria-hidden="true" />
+                <span>Copy This Device&apos;s Snapshot</span>
+              </button>
+            </div>
+            <div>
+              <label
+                htmlFor="transfer-snapshot-input"
+                className="block text-xs text-[#78716C] dark:text-[#A8A29E] mb-1"
+              >
+                Paste a transfer code (<code className="font-mono">ALDER1:...</code>) or JSON backup from another device
+              </label>
+              <textarea
+                id="transfer-snapshot-input"
+                rows={3}
+                value={transferInput}
+                onChange={(e) => setTransferInput(e.target.value)}
+                placeholder="Paste ALDER1:... code here"
+                className="w-full px-3 py-2 text-xs font-mono rounded-lg bg-white dark:bg-[#1A1A18] border border-[#D6D3D1] dark:border-[#333330] text-[#1C1917] dark:text-[#F5F5F0]"
+              />
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => void handleApplyTransferCode('merge')}
+                className="px-3.5 py-1.5 text-xs font-medium rounded-lg bg-[#1C1917] dark:bg-[#F5F5F0] text-white dark:text-[#111110]"
+              >
+                Merge Snapshot
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleApplyTransferCode('replace')}
+                className="px-3.5 py-1.5 text-xs font-medium rounded-lg border border-[#D6D3D1] dark:border-[#333330] text-[#1C1917] dark:text-[#F5F5F0]"
+              >
+                Replace Ledger
+              </button>
+            </div>
+          </div>
+        )}
+
+        <div className="pt-4 border-t border-[#ECEAE4] dark:border-[#262623] flex flex-wrap items-center gap-3">
           {!confirmClear ? (
             <button
               type="button"
@@ -589,7 +750,7 @@ export function SettingsView() {
                   await clearAllWorkspaceData();
                   setIncomeTarget('0');
                   setConfirmClear(false);
-                  showNotice('All financial records reset to ₹0 in your private database.');
+                  showNotice('All financial records reset to ₹0 locally and across signed-in devices.');
                 }}
                 className="px-3.5 py-2 text-xs font-medium rounded-lg bg-[#B91C1C] text-white"
               >

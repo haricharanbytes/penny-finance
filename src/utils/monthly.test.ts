@@ -18,6 +18,9 @@ function makeFreshDb(): DatabaseState {
     owner: null,
     sessions: [],
     workspace: createEmptyWorkspace('Personal Ledger', ''),
+    revision: 0,
+    updatedAt: '',
+    appliedMutationIds: [],
   };
 }
 

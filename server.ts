@@ -21,7 +21,17 @@ import {
   verifyOwnerLogin,
   verifyPasswordScrypt,
 } from './server/auth.ts';
-import { readDb, runDbTransaction, writeDb } from './server/store.ts';
+import {
+  readDb,
+  runWorkspaceTransaction,
+  subscribeWorkspaceUpdates,
+  writeDb,
+} from './server/store.ts';
+import {
+  applyWorkspaceMutation,
+  WorkspaceMutationError,
+  type WorkspaceMutationOp,
+} from './server/workspaceEngine.ts';
 import {
   adjustLoanBalanceTx,
   createLoanTx,
@@ -209,11 +219,103 @@ async function startServer() {
     res.json({ ok: true, token: freshToken });
   });
 
+  const extractClientId = (req: express.Request): string | undefined => {
+    const raw = req.headers['x-alder-client-id'];
+    if (typeof raw === 'string' && raw.trim().length > 0) {
+      return raw.trim().slice(0, 80);
+    }
+    return undefined;
+  };
+
+  // ── Real-Time Cross-Device Sync Stream (Authenticated SSE) ──────────────
+
+  const MAX_SYNC_STREAMS = 15;
+  const activeSyncStreams = new Set<express.Response>();
+
+  app.get('/api/sync/events', requireAuth, (req, res) => {
+    if (activeSyncStreams.size >= MAX_SYNC_STREAMS) {
+      res.status(429).json({ error: 'Too many active sync connections.' });
+      return;
+    }
+
+    res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
+    res.setHeader('Connection', 'keep-alive');
+    res.setHeader('X-Accel-Buffering', 'no');
+    res.flushHeaders?.();
+
+    activeSyncStreams.add(res);
+
+    const db = readDb();
+    res.write(
+      `event: connected\ndata: ${JSON.stringify({
+        revision: db.revision,
+        updatedAt: db.updatedAt,
+      })}\n\n`
+    );
+
+    const unsubscribe = subscribeWorkspaceUpdates((event) => {
+      if (res.writableEnded) return;
+      res.write(`event: workspace_updated\ndata: ${JSON.stringify(event)}\n\n`);
+    });
+
+    const heartbeat = setInterval(() => {
+      if (res.writableEnded) return;
+      res.write(': heartbeat\n\n');
+    }, 25_000);
+
+    req.on('close', () => {
+      clearInterval(heartbeat);
+      unsubscribe();
+      activeSyncStreams.delete(res);
+    });
+  });
+
   // ── Protected Personal Finance Data Routes ──────────────────────────────
 
   app.get('/api/workspace', requireAuth, (_req, res) => {
     const db = readDb();
-    res.json({ workspace: db.workspace });
+    res.json({
+      workspace: db.workspace,
+      revision: db.revision,
+      updatedAt: db.updatedAt,
+    });
+  });
+
+  app.post('/api/workspace/mutate', requireCsrfHeader, requireAuth, (req, res) => {
+    const op = req.body?.op as WorkspaceMutationOp | undefined;
+    const payload =
+      req.body?.payload && typeof req.body.payload === 'object'
+        ? (req.body.payload as Record<string, unknown>)
+        : {};
+    const mutationId = typeof req.body?.mutationId === 'string' ? req.body.mutationId : undefined;
+    const clientId =
+      extractClientId(req) ??
+      (typeof req.body?.clientId === 'string' ? req.body.clientId.slice(0, 80) : undefined);
+
+    if (!op || typeof op !== 'string') {
+      res.status(400).json({ error: 'Mutation operation is required.' });
+      return;
+    }
+
+    try {
+      const outcome = runWorkspaceTransaction(
+        (draft) => applyWorkspaceMutation(draft, op, payload),
+        { clientId, mutationId }
+      );
+      res.json({
+        workspace: outcome.workspace,
+        revision: outcome.revision,
+        updatedAt: outcome.updatedAt,
+        duplicate: outcome.duplicate,
+      });
+    } catch (err) {
+      if (err instanceof WorkspaceMutationError) {
+        res.status(err.status).json({ error: err.message });
+        return;
+      }
+      res.status(500).json({ error: 'Unable to save changes to the ledger.' });
+    }
   });
 
   app.put('/api/workspace', requireCsrfHeader, requireAuth, (req, res) => {
@@ -223,25 +325,59 @@ async function startServer() {
       return;
     }
 
-    const db = readDb();
-    db.workspace = {
-      ...validated,
-      settings: {
-        ...validated.settings,
-        currency: 'INR',
+    const baseRevision =
+      typeof req.body?.baseRevision === 'number' && Number.isInteger(req.body.baseRevision)
+        ? req.body.baseRevision
+        : undefined;
+    const force = req.body?.force === true;
+    const clientId = extractClientId(req);
+
+    const current = readDb();
+    if (!force && baseRevision !== undefined && baseRevision !== current.revision) {
+      res.status(409).json({
+        error: 'Workspace was updated on another device. Synced latest data.',
+        workspace: current.workspace,
+        revision: current.revision,
+        updatedAt: current.updatedAt,
+      });
+      return;
+    }
+
+    const outcome = runWorkspaceTransaction(
+      (draft) => {
+        draft.workspace = {
+          ...validated,
+          settings: {
+            ...validated.settings,
+            currency: 'INR',
+          },
+        };
       },
-    };
-    writeDb(db);
-    res.json({ workspace: db.workspace });
+      { clientId }
+    );
+
+    res.json({
+      workspace: outcome.workspace,
+      revision: outcome.revision,
+      updatedAt: outcome.updatedAt,
+    });
   });
 
-  app.post('/api/workspace/clear', requireCsrfHeader, requireAuth, (_req, res) => {
-    const db = readDb();
-    const currentName = db.workspace.profile.name || db.owner?.username || 'Personal Ledger';
-    const currentEmail = db.workspace.profile.email || '';
-    db.workspace = createEmptyWorkspace(currentName, currentEmail);
-    writeDb(db);
-    res.json({ workspace: db.workspace });
+  app.post('/api/workspace/clear', requireCsrfHeader, requireAuth, (req, res) => {
+    const clientId = extractClientId(req);
+    const outcome = runWorkspaceTransaction(
+      (draft) => {
+        const currentName = draft.workspace.profile.name || draft.owner?.username || 'Personal Ledger';
+        const currentEmail = draft.workspace.profile.email || '';
+        draft.workspace = createEmptyWorkspace(currentName, currentEmail);
+      },
+      { clientId }
+    );
+    res.json({
+      workspace: outcome.workspace,
+      revision: outcome.revision,
+      updatedAt: outcome.updatedAt,
+    });
   });
 
   // ── Transactional Loan & Debt Management Routes ─────────────────────────
@@ -256,11 +392,16 @@ async function startServer() {
 
   app.post('/api/loans', requireCsrfHeader, requireAuth, (req, res) => {
     try {
-      const result = runDbTransaction((draft) => {
-        const loan = createLoanTx(draft, req.body ?? {});
-        return { loan, workspace: draft.workspace };
+      const outcome = runWorkspaceTransaction(
+        (draft) => createLoanTx(draft, req.body ?? {}),
+        { clientId: extractClientId(req) }
+      );
+      res.status(201).json({
+        loan: outcome.result,
+        workspace: outcome.workspace,
+        revision: outcome.revision,
+        updatedAt: outcome.updatedAt,
       });
-      res.status(201).json(result);
     } catch (err) {
       handleLoanError(res, err);
     }
@@ -268,11 +409,16 @@ async function startServer() {
 
   app.post('/api/loans/funds-correction', requireCsrfHeader, requireAuth, (req, res) => {
     try {
-      const result = runDbTransaction((draft) => {
-        const transaction = manualFundsCorrectionTx(draft, req.body ?? {});
-        return { transaction, workspace: draft.workspace };
+      const outcome = runWorkspaceTransaction(
+        (draft) => manualFundsCorrectionTx(draft, req.body ?? {}),
+        { clientId: extractClientId(req) }
+      );
+      res.status(201).json({
+        transaction: outcome.result,
+        workspace: outcome.workspace,
+        revision: outcome.revision,
+        updatedAt: outcome.updatedAt,
       });
-      res.status(201).json(result);
     } catch (err) {
       handleLoanError(res, err);
     }
@@ -280,11 +426,16 @@ async function startServer() {
 
   app.put('/api/loans/:id', requireCsrfHeader, requireAuth, (req, res) => {
     try {
-      const result = runDbTransaction((draft) => {
-        const loan = updateLoanTx(draft, req.params.id, req.body ?? {});
-        return { loan, workspace: draft.workspace };
+      const outcome = runWorkspaceTransaction(
+        (draft) => updateLoanTx(draft, req.params.id, req.body ?? {}),
+        { clientId: extractClientId(req) }
+      );
+      res.json({
+        loan: outcome.result,
+        workspace: outcome.workspace,
+        revision: outcome.revision,
+        updatedAt: outcome.updatedAt,
       });
-      res.json(result);
     } catch (err) {
       handleLoanError(res, err);
     }
@@ -293,11 +444,15 @@ async function startServer() {
   app.delete('/api/loans/:id', requireCsrfHeader, requireAuth, (req, res) => {
     try {
       const removeLinked = req.query.keepTransactions !== 'true';
-      const result = runDbTransaction((draft) => {
-        deleteLoanTx(draft, req.params.id, removeLinked);
-        return { workspace: draft.workspace };
+      const outcome = runWorkspaceTransaction(
+        (draft) => deleteLoanTx(draft, req.params.id, removeLinked),
+        { clientId: extractClientId(req) }
+      );
+      res.json({
+        workspace: outcome.workspace,
+        revision: outcome.revision,
+        updatedAt: outcome.updatedAt,
       });
-      res.json(result);
     } catch (err) {
       handleLoanError(res, err);
     }
@@ -305,11 +460,17 @@ async function startServer() {
 
   app.post('/api/loans/:id/payments', requireCsrfHeader, requireAuth, (req, res) => {
     try {
-      const result = runDbTransaction((draft) => {
-        const { loan, payment } = recordLoanPaymentTx(draft, req.params.id, req.body ?? {});
-        return { loan, payment, workspace: draft.workspace };
+      const outcome = runWorkspaceTransaction(
+        (draft) => recordLoanPaymentTx(draft, req.params.id, req.body ?? {}),
+        { clientId: extractClientId(req) }
+      );
+      res.status(201).json({
+        loan: outcome.result.loan,
+        payment: outcome.result.payment,
+        workspace: outcome.workspace,
+        revision: outcome.revision,
+        updatedAt: outcome.updatedAt,
       });
-      res.status(201).json(result);
     } catch (err) {
       handleLoanError(res, err);
     }
@@ -317,11 +478,16 @@ async function startServer() {
 
   app.delete('/api/loans/:id/payments/:paymentId', requireCsrfHeader, requireAuth, (req, res) => {
     try {
-      const result = runDbTransaction((draft) => {
-        const loan = deleteLoanPaymentTx(draft, req.params.id, req.params.paymentId);
-        return { loan, workspace: draft.workspace };
+      const outcome = runWorkspaceTransaction(
+        (draft) => deleteLoanPaymentTx(draft, req.params.id, req.params.paymentId),
+        { clientId: extractClientId(req) }
+      );
+      res.json({
+        loan: outcome.result,
+        workspace: outcome.workspace,
+        revision: outcome.revision,
+        updatedAt: outcome.updatedAt,
       });
-      res.json(result);
     } catch (err) {
       handleLoanError(res, err);
     }
@@ -329,11 +495,16 @@ async function startServer() {
 
   app.post('/api/loans/:id/adjust', requireCsrfHeader, requireAuth, (req, res) => {
     try {
-      const result = runDbTransaction((draft) => {
-        const loan = adjustLoanBalanceTx(draft, req.params.id, req.body ?? {});
-        return { loan, workspace: draft.workspace };
+      const outcome = runWorkspaceTransaction(
+        (draft) => adjustLoanBalanceTx(draft, req.params.id, req.body ?? {}),
+        { clientId: extractClientId(req) }
+      );
+      res.json({
+        loan: outcome.result,
+        workspace: outcome.workspace,
+        revision: outcome.revision,
+        updatedAt: outcome.updatedAt,
       });
-      res.json(result);
     } catch (err) {
       handleLoanError(res, err);
     }
@@ -351,11 +522,16 @@ async function startServer() {
 
   app.put('/api/salary/config', requireCsrfHeader, requireAuth, (req, res) => {
     try {
-      const result = runDbTransaction((draft) => {
-        const salaryConfig = saveSalaryConfigTx(draft, req.body ?? {});
-        return { salaryConfig, workspace: draft.workspace };
+      const outcome = runWorkspaceTransaction(
+        (draft) => saveSalaryConfigTx(draft, req.body ?? {}),
+        { clientId: extractClientId(req) }
+      );
+      res.json({
+        salaryConfig: outcome.result,
+        workspace: outcome.workspace,
+        revision: outcome.revision,
+        updatedAt: outcome.updatedAt,
       });
-      res.json(result);
     } catch (err) {
       handleSalaryError(res, err);
     }
@@ -363,11 +539,16 @@ async function startServer() {
 
   app.post('/api/salary/records', requireCsrfHeader, requireAuth, (req, res) => {
     try {
-      const result = runDbTransaction((draft) => {
-        const record = upsertSalaryRecordTx(draft, req.body ?? {});
-        return { record, workspace: draft.workspace };
+      const outcome = runWorkspaceTransaction(
+        (draft) => upsertSalaryRecordTx(draft, req.body ?? {}),
+        { clientId: extractClientId(req) }
+      );
+      res.status(201).json({
+        record: outcome.result,
+        workspace: outcome.workspace,
+        revision: outcome.revision,
+        updatedAt: outcome.updatedAt,
       });
-      res.status(201).json(result);
     } catch (err) {
       handleSalaryError(res, err);
     }
@@ -375,11 +556,16 @@ async function startServer() {
 
   app.post('/api/salary/records/:id/mark-received', requireCsrfHeader, requireAuth, (req, res) => {
     try {
-      const result = runDbTransaction((draft) => {
-        const record = markSalaryReceivedTx(draft, req.params.id, req.body ?? {});
-        return { record, workspace: draft.workspace };
+      const outcome = runWorkspaceTransaction(
+        (draft) => markSalaryReceivedTx(draft, req.params.id, req.body ?? {}),
+        { clientId: extractClientId(req) }
+      );
+      res.json({
+        record: outcome.result,
+        workspace: outcome.workspace,
+        revision: outcome.revision,
+        updatedAt: outcome.updatedAt,
       });
-      res.json(result);
     } catch (err) {
       handleSalaryError(res, err);
     }
@@ -387,11 +573,15 @@ async function startServer() {
 
   app.delete('/api/salary/records/:id', requireCsrfHeader, requireAuth, (req, res) => {
     try {
-      const result = runDbTransaction((draft) => {
-        deleteSalaryRecordTx(draft, req.params.id);
-        return { workspace: draft.workspace };
+      const outcome = runWorkspaceTransaction(
+        (draft) => deleteSalaryRecordTx(draft, req.params.id),
+        { clientId: extractClientId(req) }
+      );
+      res.json({
+        workspace: outcome.workspace,
+        revision: outcome.revision,
+        updatedAt: outcome.updatedAt,
       });
-      res.json(result);
     } catch (err) {
       handleSalaryError(res, err);
     }
@@ -399,11 +589,16 @@ async function startServer() {
 
   app.post('/api/recurring/:id/record-month', requireCsrfHeader, requireAuth, (req, res) => {
     try {
-      const result = runDbTransaction((draft) => {
-        const transaction = recordRecurringForMonthTx(draft, req.params.id, req.body ?? {});
-        return { transaction, workspace: draft.workspace };
+      const outcome = runWorkspaceTransaction(
+        (draft) => recordRecurringForMonthTx(draft, req.params.id, req.body ?? {}),
+        { clientId: extractClientId(req) }
+      );
+      res.status(201).json({
+        transaction: outcome.result,
+        workspace: outcome.workspace,
+        revision: outcome.revision,
+        updatedAt: outcome.updatedAt,
       });
-      res.status(201).json(result);
     } catch (err) {
       handleSalaryError(res, err);
     }

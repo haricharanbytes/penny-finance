@@ -27,6 +27,16 @@ import type {
 } from '../types/finance';
 import { advanceDueDate, getTodayIstIso } from '../utils/finance';
 import {
+  loadPendingMutationsLocal,
+  mergeWorkspaces,
+  readLocalLedger,
+  reconcileLocalAndServerState,
+  requestBrowserPersistentStorage,
+  saveLocalLedger,
+  savePendingMutationsLocal,
+  subscribeLocalTabSync,
+} from '../utils/localPersistence';
+import {
   applyGoalContributionSync,
   applyTransactionDeleteSync,
   applyTransactionUpdateSync,
@@ -133,11 +143,47 @@ export interface MarkSalaryReceivedInput {
   notes?: string;
 }
 
+type MutationOp =
+  | 'add_transaction'
+  | 'update_transaction'
+  | 'delete_transaction'
+  | 'upsert_budget'
+  | 'delete_budget'
+  | 'upsert_subscription'
+  | 'delete_subscription'
+  | 'mark_subscription_paid'
+  | 'upsert_goal'
+  | 'delete_goal'
+  | 'contribute_goal'
+  | 'upsert_journal'
+  | 'delete_journal'
+  | 'add_category'
+  | 'update_category'
+  | 'delete_category'
+  | 'update_profile'
+  | 'update_settings';
+
+interface QueuedMutation {
+  mutationId: string;
+  op: MutationOp;
+  payload: Record<string, unknown>;
+  applyOptimistic: (prev: WorkspaceData) => WorkspaceData;
+}
+
+interface WorkspaceApiPayload {
+  workspace: WorkspaceData;
+  revision?: number;
+  updatedAt?: string;
+}
+
 interface FinanceContextValue {
   authStatus: AuthStatusResponse | null;
   workspace: WorkspaceData | null;
   isLoading: boolean;
   syncError: string | null;
+  lastSyncedAt: string | null;
+  isPersistentStorageGranted: boolean;
+  syncNow: () => Promise<boolean>;
 
   setupOwner: (params: {
     username: string;
@@ -151,7 +197,7 @@ interface FinanceContextValue {
     newPassword: string
   ) => Promise<{ ok: boolean; error?: string }>;
 
-  // CRUD actions (persisted to server database)
+  // CRUD actions (local-first IndexedDB + atomic server sync across devices)
   addTransaction: (tx: Omit<Transaction, 'id' | 'createdAt'>) => void;
   updateTransaction: (id: string, patch: Partial<Omit<Transaction, 'id' | 'createdAt'>>) => void;
   deleteTransaction: (id: string) => void;
@@ -176,10 +222,10 @@ interface FinanceContextValue {
 
   updateProfile: (patch: Partial<UserProfile>) => void;
   updateSettings: (patch: Partial<Omit<AppSettings, 'currency'>>) => void;
-  importWorkspace: (data: WorkspaceData) => void;
+  importWorkspace: (data: WorkspaceData, mode?: 'replace' | 'merge') => Promise<boolean>;
   clearAllWorkspaceData: () => Promise<void>;
 
-  // Transactional Monthly Salary & Recurring Expenses (atomic server DB operations)
+  // Transactional Monthly Salary & Recurring Expenses (atomic server DB + local mirror)
   saveSalaryConfig: (input: SaveSalaryConfigInput) => Promise<SalaryActionResult>;
   upsertSalaryRecord: (input: UpsertSalaryRecordInput) => Promise<SalaryActionResult>;
   markSalaryReceived: (
@@ -193,7 +239,7 @@ interface FinanceContextValue {
     date?: string
   ) => Promise<SalaryActionResult>;
 
-  // Transactional Loan & Debt Management (atomic server DB operations)
+  // Transactional Loan & Debt Management (atomic server DB + local mirror)
   createLoan: (input: CreateLoanInput) => Promise<LoanActionResult>;
   updateLoan: (loanId: string, input: UpdateLoanInput) => Promise<LoanActionResult>;
   deleteLoan: (loanId: string, keepTransactions?: boolean) => Promise<LoanActionResult>;
@@ -212,7 +258,7 @@ interface FinanceContextValue {
 const FinanceContext = createContext<FinanceContextValue | null>(null);
 
 function makeId(prefix: string): string {
-  return `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+  return `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
 }
 
 export function FinanceProvider({ children }: { children: React.ReactNode }) {
@@ -220,10 +266,23 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
   const [workspace, setWorkspace] = useState<WorkspaceData | null>(null);
   const [isLoading, setIsLoading] = useState(true);
   const [syncError, setSyncError] = useState<string | null>(null);
+  const [lastSyncedAt, setLastSyncedAt] = useState<string | null>(null);
+  const [isPersistentStorageGranted, setIsPersistentStorageGranted] = useState(false);
 
   // Kept strictly in React JS memory (never localStorage / sessionStorage)
   const tokenRef = useRef<string | null>(null);
-  const saveChainRef = useRef<Promise<void>>(Promise.resolve());
+  const ownerUsernameRef = useRef<string | undefined>(undefined);
+  const workspaceRef = useRef<WorkspaceData | null>(null);
+  const clientIdRef = useRef<string>(makeId('dev'));
+  const revisionRef = useRef<number>(-1);
+  const pendingQueueRef = useRef<QueuedMutation[]>([]);
+  const flushingPromiseRef = useRef<Promise<void> | null>(null);
+  const retryTimerRef = useRef<number | null>(null);
+  const fetchInFlightRef = useRef<Promise<boolean> | null>(null);
+
+  useEffect(() => {
+    workspaceRef.current = workspace;
+  }, [workspace]);
 
   const apiFetch = useCallback(async (url: string, init: RequestInit = {}) => {
     const headers = new Headers(init.headers ?? {});
@@ -233,6 +292,7 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
     if (init.method && init.method.toUpperCase() !== 'GET') {
       headers.set('X-Requested-With', 'AlderApp');
     }
+    headers.set('X-Alder-Client-Id', clientIdRef.current);
     if (tokenRef.current) {
       headers.set('Authorization', `Bearer ${tokenRef.current}`);
     }
@@ -243,33 +303,332 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
     });
   }, []);
 
-  const fetchWorkspace = useCallback(async () => {
-    const res = await apiFetch('/api/workspace');
-    if (res.status === 401) {
-      tokenRef.current = null;
-      setWorkspace(null);
-      setAuthStatus((prev) => (prev ? { ...prev, authenticated: false } : prev));
+  const persistPendingQueueToDevice = useCallback(() => {
+    savePendingMutationsLocal(
+      ownerUsernameRef.current,
+      pendingQueueRef.current.map((item) => ({
+        mutationId: item.mutationId,
+        op: item.op,
+        payload: item.payload,
+      }))
+    );
+  }, []);
+
+  const persistLocalSnapshot = useCallback(
+    (ws: WorkspaceData, revision: number, updatedAt: string) => {
+      void saveLocalLedger({
+        username: ownerUsernameRef.current,
+        workspace: ws,
+        revision: Math.max(0, revision),
+        updatedAt,
+        pendingMutationCount: pendingQueueRef.current.length,
+        broadcastClientId: clientIdRef.current,
+      });
+    },
+    []
+  );
+
+  const handleUnauthorized = useCallback(() => {
+    tokenRef.current = null;
+    pendingQueueRef.current = [];
+    revisionRef.current = -1;
+    setWorkspace(null);
+    setLastSyncedAt(null);
+    setAuthStatus((prev) => (prev ? { ...prev, authenticated: false } : prev));
+  }, []);
+
+  const applyServerSnapshot = useCallback(
+    (payload: WorkspaceApiPayload, forceApply = false) => {
+      const incomingRev =
+        typeof payload.revision === 'number' && Number.isInteger(payload.revision)
+          ? payload.revision
+          : Math.max(0, revisionRef.current);
+
+      if (!forceApply && incomingRev < revisionRef.current) {
+        return;
+      }
+
+      if (typeof payload.revision === 'number' && Number.isInteger(payload.revision)) {
+        revisionRef.current = payload.revision;
+      }
+
+      // Re-apply any still-pending local mutations on top of the latest canonical server state
+      const merged = pendingQueueRef.current.reduce(
+        (acc, item) => item.applyOptimistic(acc),
+        payload.workspace
+      );
+      const updatedAt = payload.updatedAt ?? new Date().toISOString();
+      workspaceRef.current = merged;
+      setWorkspace(merged);
+      setLastSyncedAt(updatedAt);
+      persistLocalSnapshot(merged, Math.max(0, revisionRef.current), updatedAt);
+    },
+    [persistLocalSnapshot]
+  );
+
+  const pushRecoveredWorkspaceToServer = useCallback(
+    async (ws: WorkspaceData): Promise<WorkspaceApiPayload | null> => {
+      try {
+        const res = await apiFetch('/api/workspace', {
+          method: 'PUT',
+          body: JSON.stringify({
+            workspace: {
+              ...ws,
+              settings: { ...ws.settings, currency: 'INR' },
+            },
+            force: true,
+          }),
+        });
+        if (!res.ok) return null;
+        return (await res.json()) as WorkspaceApiPayload;
+      } catch {
+        return null;
+      }
+    },
+    [apiFetch]
+  );
+
+  const fetchWorkspace = useCallback(
+    async (forceApply = false, allowLocalRecovery = false): Promise<boolean> => {
+      if (fetchInFlightRef.current) {
+        return fetchInFlightRef.current;
+      }
+
+      const promise = (async () => {
+        const ownerKey = ownerUsernameRef.current;
+        const localLedger = allowLocalRecovery ? await readLocalLedger(ownerKey) : null;
+
+        // Instant local-first hydration while waiting for server confirmation
+        if (allowLocalRecovery && localLedger && !workspaceRef.current) {
+          workspaceRef.current = localLedger.workspace;
+          revisionRef.current = localLedger.revision;
+          setWorkspace(localLedger.workspace);
+          setLastSyncedAt(localLedger.updatedAt);
+        }
+
+        // Rehydrate any offline mutations saved prior to reload
+        if (allowLocalRecovery && pendingQueueRef.current.length === 0) {
+          const savedQueue = loadPendingMutationsLocal(ownerKey);
+          if (savedQueue.length > 0) {
+            pendingQueueRef.current = savedQueue.map((item) => ({
+              mutationId: item.mutationId,
+              op: item.op as MutationOp,
+              payload: item.payload,
+              applyOptimistic: (prev) => prev,
+            }));
+          }
+        }
+
+        try {
+          const res = await apiFetch('/api/workspace', { cache: 'no-store' });
+          if (res.status === 401) {
+            handleUnauthorized();
+            return false;
+          }
+          if (!res.ok) {
+            throw new Error('Failed to load workspace data.');
+          }
+          const data = (await res.json()) as WorkspaceApiPayload;
+          const serverRev =
+            typeof data.revision === 'number' && Number.isInteger(data.revision)
+              ? data.revision
+              : 0;
+          const serverUpdatedAt = data.updatedAt ?? new Date().toISOString();
+
+          if (allowLocalRecovery && localLedger) {
+            const decision = reconcileLocalAndServerState({
+              local: localLedger,
+              serverWorkspace: data.workspace,
+              serverRevision: serverRev,
+              serverUpdatedAt,
+              hasPendingLocalMutations: pendingQueueRef.current.length > 0,
+            });
+
+            if (
+              decision.kind === 'restore_server_from_local' ||
+              decision.kind === 'merge_and_push'
+            ) {
+              // Preserve local device data and immediately push it back to the server so all devices converge
+              const pushed = await pushRecoveredWorkspaceToServer(decision.workspace);
+              if (pushed) {
+                pendingQueueRef.current = [];
+                persistPendingQueueToDevice();
+                applyServerSnapshot(pushed, true);
+              } else {
+                revisionRef.current = decision.revision;
+                workspaceRef.current = decision.workspace;
+                setWorkspace(decision.workspace);
+                setLastSyncedAt(decision.updatedAt);
+                persistLocalSnapshot(decision.workspace, decision.revision, decision.updatedAt);
+              }
+              setSyncError(null);
+              return true;
+            }
+          }
+
+          applyServerSnapshot(data, forceApply);
+          if (pendingQueueRef.current.length === 0) {
+            setSyncError(null);
+          }
+          return true;
+        } catch {
+          // Offline fallback: stay operational on the device's local IndexedDB/localStorage ledger
+          if (localLedger || workspaceRef.current) {
+            setSyncError('Working from local device storage — changes will sync automatically when reconnected.');
+            return true;
+          }
+          throw new Error('Failed to load workspace data.');
+        } finally {
+          fetchInFlightRef.current = null;
+        }
+      })();
+
+      fetchInFlightRef.current = promise;
+      return promise;
+    },
+    [
+      apiFetch,
+      applyServerSnapshot,
+      handleUnauthorized,
+      persistLocalSnapshot,
+      persistPendingQueueToDevice,
+      pushRecoveredWorkspaceToServer,
+    ]
+  );
+
+  const flushMutationQueue = useCallback(async (): Promise<void> => {
+    if (flushingPromiseRef.current) {
+      return flushingPromiseRef.current;
+    }
+
+    if (retryTimerRef.current !== null) {
+      window.clearTimeout(retryTimerRef.current);
+      retryTimerRef.current = null;
+    }
+
+    const runner = (async () => {
+      while (pendingQueueRef.current.length > 0) {
+        const nextItem = pendingQueueRef.current[0];
+        try {
+          const res = await apiFetch('/api/workspace/mutate', {
+            method: 'POST',
+            body: JSON.stringify({
+              op: nextItem.op,
+              mutationId: nextItem.mutationId,
+              clientId: clientIdRef.current,
+              payload: nextItem.payload,
+            }),
+          });
+
+          if (res.status === 401) {
+            handleUnauthorized();
+            return;
+          }
+
+          if (res.status >= 400 && res.status < 500) {
+            pendingQueueRef.current.shift();
+            persistPendingQueueToDevice();
+            let errMsg = 'Could not save your latest change.';
+            try {
+              const errData = (await res.json()) as { error?: string };
+              if (errData.error) errMsg = errData.error;
+            } catch {
+              // Ignore parse failure
+            }
+            setSyncError(errMsg);
+            await fetchWorkspace(true, false).catch(() => undefined);
+            continue;
+          }
+
+          if (!res.ok) {
+            throw new Error('Server temporarily unavailable');
+          }
+
+          const data = (await res.json()) as WorkspaceApiPayload;
+          pendingQueueRef.current.shift();
+          persistPendingQueueToDevice();
+          applyServerSnapshot(data);
+          if (pendingQueueRef.current.length === 0) {
+            setSyncError(null);
+          }
+        } catch {
+          persistPendingQueueToDevice();
+          setSyncError(
+            'Saved locally on this device — pending changes will sync automatically when reconnected.'
+          );
+          retryTimerRef.current = window.setTimeout(() => {
+            void flushMutationQueue();
+          }, 3000);
+          return;
+        }
+      }
+    })();
+
+    flushingPromiseRef.current = runner.finally(() => {
+      flushingPromiseRef.current = null;
+    });
+
+    return flushingPromiseRef.current;
+  }, [apiFetch, applyServerSnapshot, fetchWorkspace, handleUnauthorized, persistPendingQueueToDevice]);
+
+  const enqueueMutation = useCallback(
+    (
+      op: MutationOp,
+      payload: Record<string, unknown>,
+      applyOptimistic: (prev: WorkspaceData) => WorkspaceData
+    ) => {
+      const item: QueuedMutation = {
+        mutationId: makeId('mut'),
+        op,
+        payload,
+        applyOptimistic,
+      };
+      pendingQueueRef.current.push(item);
+      persistPendingQueueToDevice();
+
+      setWorkspace((prev) => {
+        if (!prev) return prev;
+        const next = applyOptimistic(prev);
+        workspaceRef.current = next;
+        const nowIso = new Date().toISOString();
+        persistLocalSnapshot(next, Math.max(0, revisionRef.current), nowIso);
+        return next;
+      });
+      void flushMutationQueue();
+    },
+    [flushMutationQueue, persistLocalSnapshot, persistPendingQueueToDevice]
+  );
+
+  const syncNow = useCallback(async (): Promise<boolean> => {
+    try {
+      await flushMutationQueue();
+      return await fetchWorkspace(true, true);
+    } catch {
+      setSyncError('Unable to reach the server to sync. Your data remains saved locally on this device.');
       return false;
     }
-    if (!res.ok) {
-      throw new Error('Failed to load workspace data.');
-    }
-    const data = (await res.json()) as { workspace: WorkspaceData };
-    setWorkspace(data.workspace);
-    return true;
-  }, [apiFetch]);
+  }, [fetchWorkspace, flushMutationQueue]);
 
+  // Initial session bootstrap & persistent storage permission request
   useEffect(() => {
     let active = true;
     const bootstrap = async () => {
+      void requestBrowserPersistentStorage().then((granted) => {
+        if (active) setIsPersistentStorageGranted(granted);
+      });
+
       try {
-        const res = await apiFetch('/api/auth/status');
+        const res = await apiFetch('/api/auth/status', { cache: 'no-store' });
         if (!res.ok) throw new Error('Unable to reach server.');
         const status = (await res.json()) as AuthStatusResponse;
         if (!active) return;
+        ownerUsernameRef.current = status.username;
         setAuthStatus(status);
         if (status.authenticated) {
-          await fetchWorkspace();
+          await fetchWorkspace(true, true);
+          if (pendingQueueRef.current.length > 0) {
+            void flushMutationQueue();
+          }
         }
       } catch {
         if (active) {
@@ -283,7 +642,151 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
     return () => {
       active = false;
     };
-  }, [apiFetch, fetchWorkspace]);
+  }, [apiFetch, fetchWorkspace, flushMutationQueue]);
+
+  // Real-time cross-device SSE listener + same-device multi-tab local sync + focus/visibility/online reconciliation
+  useEffect(() => {
+    if (!authStatus?.authenticated) return;
+
+    let cancelled = false;
+    let reconnectTimer: number | null = null;
+    let backoffMs = 1000;
+    let currentController: AbortController | null = null;
+
+    const unsubscribeLocalTabs = subscribeLocalTabSync(
+      ownerUsernameRef.current,
+      clientIdRef.current,
+      () => {
+        void readLocalLedger(ownerUsernameRef.current).then((local) => {
+          if (cancelled || !local) return;
+          if (local.revision > revisionRef.current) {
+            revisionRef.current = local.revision;
+            workspaceRef.current = local.workspace;
+            setWorkspace(local.workspace);
+            setLastSyncedAt(local.updatedAt);
+          }
+        });
+      }
+    );
+
+    const handleRemoteSignal = (dataStr: string, eventType: string) => {
+      try {
+        const parsed = JSON.parse(dataStr) as {
+          revision?: number;
+          updatedAt?: string;
+          clientId?: string;
+        };
+        if (typeof parsed.revision !== 'number') return;
+
+        const isSelfEcho = parsed.clientId && parsed.clientId === clientIdRef.current;
+        if (eventType === 'workspace_updated' && isSelfEcho && parsed.revision <= revisionRef.current) {
+          return;
+        }
+        if (parsed.revision > revisionRef.current) {
+          void fetchWorkspace(false, false).catch(() => undefined);
+        }
+      } catch {
+        // Ignore malformed heartbeat/data frames
+      }
+    };
+
+    const connectStream = async () => {
+      if (cancelled) return;
+      currentController = new AbortController();
+
+      try {
+        const res = await apiFetch('/api/sync/events', {
+          method: 'GET',
+          headers: { Accept: 'text/event-stream' },
+          signal: currentController.signal,
+          cache: 'no-store',
+        });
+
+        if (res.status === 401) {
+          handleUnauthorized();
+          return;
+        }
+
+        if (!res.ok || !res.body) {
+          throw new Error('Sync stream unavailable');
+        }
+
+        backoffMs = 1000;
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = '';
+
+        while (!cancelled) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+
+          const frames = buffer.split('\n\n');
+          buffer = frames.pop() ?? '';
+
+          for (const frame of frames) {
+            if (!frame.trim() || frame.startsWith(':')) continue;
+            let eventType = 'message';
+            const dataLines: string[] = [];
+            for (const line of frame.split('\n')) {
+              if (line.startsWith('event:')) {
+                eventType = line.slice(6).trim();
+              } else if (line.startsWith('data:')) {
+                dataLines.push(line.slice(5).trim());
+              }
+            }
+            if (dataLines.length > 0) {
+              handleRemoteSignal(dataLines.join('\n'), eventType);
+            }
+          }
+        }
+      } catch {
+        // Stream disconnected or aborted — reconnect below if still active
+      }
+
+      if (!cancelled) {
+        reconnectTimer = window.setTimeout(() => {
+          void connectStream();
+        }, backoffMs);
+        backoffMs = Math.min(backoffMs * 2, 15_000);
+      }
+    };
+
+    void connectStream();
+
+    const handleVisibilityOrFocus = () => {
+      if (document.visibilityState === 'visible') {
+        void flushMutationQueue().then(() => fetchWorkspace(false, true).catch(() => undefined));
+      }
+    };
+
+    const handleOnline = () => {
+      void flushMutationQueue().then(() => fetchWorkspace(false, true).catch(() => undefined));
+    };
+
+    window.addEventListener('focus', handleVisibilityOrFocus);
+    document.addEventListener('visibilitychange', handleVisibilityOrFocus);
+    window.addEventListener('online', handleOnline);
+
+    return () => {
+      cancelled = true;
+      unsubscribeLocalTabs();
+      currentController?.abort();
+      if (reconnectTimer !== null) window.clearTimeout(reconnectTimer);
+      window.removeEventListener('focus', handleVisibilityOrFocus);
+      document.removeEventListener('visibilitychange', handleVisibilityOrFocus);
+      window.removeEventListener('online', handleOnline);
+    };
+  }, [apiFetch, authStatus?.authenticated, fetchWorkspace, flushMutationQueue, handleUnauthorized]);
+
+  // Clean up retry timer on unmount
+  useEffect(() => {
+    return () => {
+      if (retryTimerRef.current !== null) {
+        window.clearTimeout(retryTimerRef.current);
+      }
+    };
+  }, []);
 
   // Sync dark mode class on <html>
   useEffect(() => {
@@ -295,45 +798,6 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
       root.classList.remove('dark');
     }
   }, [workspace?.settings.theme]);
-
-  const persistWorkspace = useCallback(
-    (next: WorkspaceData) => {
-      saveChainRef.current = saveChainRef.current
-        .then(async () => {
-          const res = await apiFetch('/api/workspace', {
-            method: 'PUT',
-            body: JSON.stringify({ workspace: next }),
-          });
-          if (res.status === 401) {
-            tokenRef.current = null;
-            setWorkspace(null);
-            setAuthStatus((prev) => (prev ? { ...prev, authenticated: false } : prev));
-            return;
-          }
-          if (!res.ok) {
-            setSyncError('Could not save your latest changes to the database.');
-          } else {
-            setSyncError(null);
-          }
-        })
-        .catch(() => {
-          setSyncError('Network error while saving changes.');
-        });
-    },
-    [apiFetch]
-  );
-
-  const mutateWorkspace = useCallback(
-    (updater: (prev: WorkspaceData) => WorkspaceData) => {
-      setWorkspace((prev) => {
-        if (!prev) return prev;
-        const next = updater(prev);
-        persistWorkspace(next);
-        return next;
-      });
-    },
-    [persistWorkspace]
-  );
 
   const setupOwner = useCallback(
     async (params: { username: string; password: string; displayName: string }) => {
@@ -352,13 +816,15 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
           return { ok: false, error: data.error ?? 'Setup failed.' };
         }
         tokenRef.current = data.token ?? null;
+        ownerUsernameRef.current = data.username;
+        revisionRef.current = -1;
         setAuthStatus({
           authenticated: true,
           needsSetup: false,
           usesEnvCredentials: false,
           username: data.username,
         });
-        await fetchWorkspace();
+        await fetchWorkspace(true, true);
         return { ok: true };
       } catch {
         return { ok: false, error: 'Unable to complete setup.' };
@@ -384,19 +850,24 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
           return { ok: false, error: data.error ?? 'Invalid username or password.' };
         }
         tokenRef.current = data.token ?? null;
+        ownerUsernameRef.current = data.username;
+        revisionRef.current = -1;
         setAuthStatus((prev) => ({
           authenticated: true,
           needsSetup: false,
           usesEnvCredentials: prev?.usesEnvCredentials ?? false,
           username: data.username,
         }));
-        await fetchWorkspace();
+        await fetchWorkspace(true, true);
+        if (pendingQueueRef.current.length > 0) {
+          void flushMutationQueue();
+        }
         return { ok: true };
       } catch {
         return { ok: false, error: 'Unable to reach authentication server.' };
       }
     },
-    [apiFetch, fetchWorkspace]
+    [apiFetch, fetchWorkspace, flushMutationQueue]
   );
 
   const signOut = useCallback(async () => {
@@ -406,7 +877,12 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
       // Ignore network errors during sign-out cleanup
     } finally {
       tokenRef.current = null;
+      pendingQueueRef.current = [];
+      revisionRef.current = -1;
+      workspaceRef.current = null;
       setWorkspace(null);
+      setLastSyncedAt(null);
+      setSyncError(null);
       setAuthStatus((prev) =>
         prev ? { ...prev, authenticated: false, username: undefined } : prev
       );
@@ -438,39 +914,42 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
 
   const addTransaction = useCallback(
     (tx: Omit<Transaction, 'id' | 'createdAt'>) => {
-      mutateWorkspace((prev) => ({
-        ...prev,
-        transactions: [
-          {
-            ...tx,
-            id: makeId('tx'),
-            createdAt: new Date().toISOString(),
-          },
-          ...prev.transactions,
-        ],
-      }));
+      const id = makeId('tx');
+      const createdAt = new Date().toISOString();
+      const fullTx: Transaction = { ...tx, id, createdAt };
+      enqueueMutation('add_transaction', fullTx as unknown as Record<string, unknown>, (prev) => {
+        if (prev.transactions.some((t) => t.id === id)) return prev;
+        return {
+          ...prev,
+          transactions: [fullTx, ...prev.transactions],
+        };
+      });
     },
-    [mutateWorkspace]
+    [enqueueMutation]
   );
 
   const updateTransaction = useCallback(
     (id: string, patch: Partial<Omit<Transaction, 'id' | 'createdAt'>>) => {
-      mutateWorkspace((prev) => applyTransactionUpdateSync(prev, id, patch));
+      enqueueMutation('update_transaction', { id, patch }, (prev) =>
+        applyTransactionUpdateSync(prev, id, patch)
+      );
     },
-    [mutateWorkspace]
+    [enqueueMutation]
   );
 
   const deleteTransaction = useCallback(
     (id: string) => {
-      mutateWorkspace((prev) => applyTransactionDeleteSync(prev, id));
+      enqueueMutation('delete_transaction', { id }, (prev) => applyTransactionDeleteSync(prev, id));
     },
-    [mutateWorkspace]
+    [enqueueMutation]
   );
 
   const upsertBudget = useCallback(
     (budget: Omit<Budget, 'id'> & { id?: string }) => {
-      mutateWorkspace((prev) => {
-        if (budget.id) {
+      const generatedId = budget.id ?? makeId('bud');
+      const payload = { ...budget, id: budget.id ?? generatedId };
+      enqueueMutation('upsert_budget', payload, (prev) => {
+        if (budget.id && prev.budgets.some((b) => b.id === budget.id)) {
           return {
             ...prev,
             budgets: prev.budgets.map((b) =>
@@ -489,27 +968,29 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
         }
         return {
           ...prev,
-          budgets: [...prev.budgets, { ...budget, id: makeId('bud') }],
+          budgets: [...prev.budgets, { ...budget, id: generatedId }],
         };
       });
     },
-    [mutateWorkspace]
+    [enqueueMutation]
   );
 
   const deleteBudget = useCallback(
     (id: string) => {
-      mutateWorkspace((prev) => ({
+      enqueueMutation('delete_budget', { id }, (prev) => ({
         ...prev,
         budgets: prev.budgets.filter((b) => b.id !== id),
       }));
     },
-    [mutateWorkspace]
+    [enqueueMutation]
   );
 
   const upsertSubscription = useCallback(
     (sub: Omit<Subscription, 'id'> & { id?: string }) => {
-      mutateWorkspace((prev) => {
-        if (sub.id) {
+      const generatedId = sub.id ?? makeId('sub');
+      const payload = { ...sub, id: sub.id ?? generatedId };
+      enqueueMutation('upsert_subscription', payload, (prev) => {
+        if (sub.id && prev.subscriptions.some((s) => s.id === sub.id)) {
           return {
             ...prev,
             subscriptions: prev.subscriptions.map((s) =>
@@ -519,31 +1000,31 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
         }
         return {
           ...prev,
-          subscriptions: [{ ...sub, id: makeId('sub') }, ...prev.subscriptions],
+          subscriptions: [{ ...sub, id: generatedId }, ...prev.subscriptions],
         };
       });
     },
-    [mutateWorkspace]
+    [enqueueMutation]
   );
 
   const deleteSubscription = useCallback(
     (id: string) => {
-      mutateWorkspace((prev) => ({
+      enqueueMutation('delete_subscription', { id }, (prev) => ({
         ...prev,
         subscriptions: prev.subscriptions.filter((s) => s.id !== id),
       }));
     },
-    [mutateWorkspace]
+    [enqueueMutation]
   );
 
   const markSubscriptionPaid = useCallback(
     (id: string) => {
-      mutateWorkspace((prev) => {
+      const todayIso = getTodayIstIso();
+      const txId = makeId('tx');
+      enqueueMutation('mark_subscription_paid', { id, todayIso, txId }, (prev) => {
         const sub = prev.subscriptions.find((s) => s.id === id);
         if (!sub) return prev;
-        const todayIso = getTodayIstIso();
         const monthKey = todayIso.slice(0, 7);
-        // Prevent duplicate monthly recurring charges in the same month
         if (
           sub.frequency === 'monthly' &&
           (sub.paidMonths?.includes(monthKey) ||
@@ -555,7 +1036,7 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
         }
         const nextDue = advanceDueDate(sub.nextDueDate, sub.frequency);
         const loggedTx: Transaction = {
-          id: makeId('tx'),
+          id: txId,
           title: sub.name,
           amount: sub.amount,
           type: 'expense',
@@ -584,13 +1065,15 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
         };
       });
     },
-    [mutateWorkspace]
+    [enqueueMutation]
   );
 
   const upsertGoal = useCallback(
     (goal: Omit<SavingsGoal, 'id'> & { id?: string }) => {
-      mutateWorkspace((prev) => {
-        if (goal.id) {
+      const generatedId = goal.id ?? makeId('goal');
+      const payload = { ...goal, id: goal.id ?? generatedId };
+      enqueueMutation('upsert_goal', payload, (prev) => {
+        if (goal.id && prev.goals.some((g) => g.id === goal.id)) {
           return {
             ...prev,
             goals: prev.goals.map((g) => (g.id === goal.id ? { ...g, ...goal, id: goal.id } : g)),
@@ -598,37 +1081,42 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
         }
         return {
           ...prev,
-          goals: [...prev.goals, { ...goal, id: makeId('goal') }],
+          goals: [...prev.goals, { ...goal, id: generatedId }],
         };
       });
     },
-    [mutateWorkspace]
+    [enqueueMutation]
   );
 
   const deleteGoal = useCallback(
     (id: string) => {
-      mutateWorkspace((prev) => ({
+      enqueueMutation('delete_goal', { id }, (prev) => ({
         ...prev,
         goals: prev.goals.filter((g) => g.id !== id),
       }));
     },
-    [mutateWorkspace]
+    [enqueueMutation]
   );
 
   const contributeToGoal = useCallback(
     (id: string, amount: number, logTransaction: boolean) => {
       if (!Number.isFinite(amount) || amount <= 0) return;
-      mutateWorkspace((prev) =>
-        applyGoalContributionSync(prev, id, amount, logTransaction, getTodayIstIso(), makeId('tx'))
+      const todayIso = getTodayIstIso();
+      const txId = makeId('tx');
+      enqueueMutation('contribute_goal', { id, amount, logTransaction, todayIso, txId }, (prev) =>
+        applyGoalContributionSync(prev, id, amount, logTransaction, todayIso, txId)
       );
     },
-    [mutateWorkspace]
+    [enqueueMutation]
   );
 
   const upsertJournalEntry = useCallback(
     (entry: Omit<JournalEntry, 'id' | 'createdAt'> & { id?: string }) => {
-      mutateWorkspace((prev) => {
-        if (entry.id) {
+      const generatedId = entry.id ?? makeId('jr');
+      const createdAt = new Date().toISOString();
+      const payload = { ...entry, id: entry.id ?? generatedId, createdAt };
+      enqueueMutation('upsert_journal', payload, (prev) => {
+        if (entry.id && prev.journal.some((j) => j.id === entry.id)) {
           return {
             ...prev,
             journal: prev.journal.map((j) =>
@@ -641,57 +1129,60 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
           journal: [
             {
               ...entry,
-              id: makeId('jr'),
-              createdAt: new Date().toISOString(),
+              id: generatedId,
+              createdAt,
             },
             ...prev.journal,
           ],
         };
       });
     },
-    [mutateWorkspace]
+    [enqueueMutation]
   );
 
   const deleteJournalEntry = useCallback(
     (id: string) => {
-      mutateWorkspace((prev) => ({
+      enqueueMutation('delete_journal', { id }, (prev) => ({
         ...prev,
         journal: prev.journal.filter((j) => j.id !== id),
       }));
     },
-    [mutateWorkspace]
+    [enqueueMutation]
   );
 
   const addCategory = useCallback(
     (cat: Omit<Category, 'id' | 'isCustom'>) => {
-      mutateWorkspace((prev) => ({
-        ...prev,
-        categories: [
-          ...prev.categories,
-          {
-            ...cat,
-            id: makeId('cat-custom'),
-            isCustom: true,
-          },
-        ],
-      }));
+      const id = makeId('cat-custom');
+      enqueueMutation('add_category', { ...cat, id }, (prev) => {
+        if (
+          prev.categories.some(
+            (c) => c.name.toLowerCase() === cat.name.trim().toLowerCase() && c.type === cat.type
+          )
+        ) {
+          return prev;
+        }
+        return {
+          ...prev,
+          categories: [...prev.categories, { ...cat, id, isCustom: true }],
+        };
+      });
     },
-    [mutateWorkspace]
+    [enqueueMutation]
   );
 
   const updateCategory = useCallback(
     (id: string, patch: Partial<Omit<Category, 'id' | 'type'>>) => {
-      mutateWorkspace((prev) => ({
+      enqueueMutation('update_category', { id, patch }, (prev) => ({
         ...prev,
         categories: prev.categories.map((c) => (c.id === id ? { ...c, ...patch } : c)),
       }));
     },
-    [mutateWorkspace]
+    [enqueueMutation]
   );
 
   const deleteCategory = useCallback(
     (id: string) => {
-      mutateWorkspace((prev) => {
+      enqueueMutation('delete_category', { id }, (prev) => {
         const target = prev.categories.find((c) => c.id === id);
         if (!target || !target.isCustom) return prev;
         const fallbackId = target.type === 'income' ? 'cat-other-inc' : 'cat-personal';
@@ -708,78 +1199,117 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
         };
       });
     },
-    [mutateWorkspace]
+    [enqueueMutation]
   );
 
   const updateProfile = useCallback(
     (patch: Partial<UserProfile>) => {
-      mutateWorkspace((prev) => ({
+      enqueueMutation('update_profile', { patch }, (prev) => ({
         ...prev,
         profile: { ...prev.profile, ...patch },
       }));
     },
-    [mutateWorkspace]
+    [enqueueMutation]
   );
 
   const updateSettings = useCallback(
     (patch: Partial<Omit<AppSettings, 'currency'>>) => {
-      mutateWorkspace((prev) => ({
+      enqueueMutation('update_settings', { patch }, (prev) => ({
         ...prev,
         settings: { ...prev.settings, ...patch, currency: 'INR' },
       }));
     },
-    [mutateWorkspace]
+    [enqueueMutation]
   );
 
   const importWorkspace = useCallback(
-    (data: WorkspaceData) => {
-      mutateWorkspace(() => ({
-        ...data,
-        settings: { ...data.settings, currency: 'INR' },
-      }));
+    async (data: WorkspaceData, mode: 'replace' | 'merge' = 'replace'): Promise<boolean> => {
+      try {
+        await flushMutationQueue();
+        const current = workspaceRef.current;
+        const targetWorkspace =
+          mode === 'merge' && current
+            ? mergeWorkspaces(current, data)
+            : {
+                ...data,
+                settings: { ...data.settings, currency: 'INR' as const },
+              };
+
+        // Always save locally on this device immediately
+        const nowIso = new Date().toISOString();
+        workspaceRef.current = targetWorkspace;
+        setWorkspace(targetWorkspace);
+        persistLocalSnapshot(targetWorkspace, Math.max(0, revisionRef.current), nowIso);
+
+        const res = await apiFetch('/api/workspace', {
+          method: 'PUT',
+          body: JSON.stringify({
+            workspace: targetWorkspace,
+            force: true,
+          }),
+        });
+        if (res.status === 401) {
+          handleUnauthorized();
+          return false;
+        }
+        if (!res.ok) {
+          setSyncError('Saved locally on this device, but could not push to the server.');
+          return true;
+        }
+        const saved = (await res.json()) as WorkspaceApiPayload;
+        applyServerSnapshot(saved, true);
+        setSyncError(null);
+        return true;
+      } catch {
+        setSyncError('Saved locally on this device — will sync across devices when reconnected.');
+        return true;
+      }
     },
-    [mutateWorkspace]
+    [apiFetch, applyServerSnapshot, flushMutationQueue, handleUnauthorized, persistLocalSnapshot]
   );
 
   const clearAllWorkspaceData = useCallback(async () => {
+    pendingQueueRef.current = [];
+    persistPendingQueueToDevice();
     const res = await apiFetch('/api/workspace/clear', { method: 'POST' });
-    if (res.ok) {
-      const data = (await res.json()) as { workspace: WorkspaceData };
-      setWorkspace(data.workspace);
+    if (res.status === 401) {
+      handleUnauthorized();
+      return;
     }
-  }, [apiFetch]);
+    if (res.ok) {
+      const data = (await res.json()) as WorkspaceApiPayload;
+      applyServerSnapshot(data, true);
+      setSyncError(null);
+    }
+  }, [apiFetch, applyServerSnapshot, handleUnauthorized, persistPendingQueueToDevice]);
 
   const runLoanApi = useCallback(
     async (url: string, method: string, body?: unknown): Promise<LoanActionResult> => {
       try {
-        // Wait for any pending workspace saves so server state stays strictly serialized
-        await saveChainRef.current;
+        await flushMutationQueue();
         const res = await apiFetch(url, {
           method,
           body: body !== undefined ? JSON.stringify(body) : undefined,
         });
         if (res.status === 401) {
-          tokenRef.current = null;
-          setWorkspace(null);
-          setAuthStatus((prev) => (prev ? { ...prev, authenticated: false } : prev));
+          handleUnauthorized();
           return { ok: false, error: 'Session expired. Please sign in again.' };
         }
-        const data = (await res.json()) as {
-          workspace?: WorkspaceData;
+        const data = (await res.json()) as WorkspaceApiPayload & {
           loan?: LoanRecord;
           error?: string;
         };
         if (!res.ok || !data.workspace) {
           return { ok: false, error: data.error ?? 'Operation could not be completed.' };
         }
-        setWorkspace(data.workspace);
+        applyServerSnapshot(data);
         setSyncError(null);
         return { ok: true, loan: data.loan };
       } catch {
         return { ok: false, error: 'Network error while updating loan records.' };
       }
     },
-    [apiFetch]
+    [apiFetch, applyServerSnapshot, flushMutationQueue, handleUnauthorized]
   );
 
   const createLoan = useCallback(
@@ -826,19 +1356,16 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
   const runSalaryApi = useCallback(
     async (url: string, method: string, body?: unknown): Promise<SalaryActionResult> => {
       try {
-        await saveChainRef.current;
+        await flushMutationQueue();
         const res = await apiFetch(url, {
           method,
           body: body !== undefined ? JSON.stringify(body) : undefined,
         });
         if (res.status === 401) {
-          tokenRef.current = null;
-          setWorkspace(null);
-          setAuthStatus((prev) => (prev ? { ...prev, authenticated: false } : prev));
+          handleUnauthorized();
           return { ok: false, error: 'Session expired. Please sign in again.' };
         }
-        const data = (await res.json()) as {
-          workspace?: WorkspaceData;
+        const data = (await res.json()) as WorkspaceApiPayload & {
           record?: SalaryRecord;
           salaryConfig?: SalaryConfig;
           error?: string;
@@ -846,14 +1373,14 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
         if (!res.ok || !data.workspace) {
           return { ok: false, error: data.error ?? 'Operation could not be completed.' };
         }
-        setWorkspace(data.workspace);
+        applyServerSnapshot(data);
         setSyncError(null);
         return { ok: true, record: data.record, salaryConfig: data.salaryConfig };
       } catch {
         return { ok: false, error: 'Network error while updating salary records.' };
       }
     },
-    [apiFetch]
+    [apiFetch, applyServerSnapshot, flushMutationQueue, handleUnauthorized]
   );
 
   const saveSalaryConfig = useCallback(
@@ -904,6 +1431,9 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
       workspace,
       isLoading,
       syncError,
+      lastSyncedAt,
+      isPersistentStorageGranted,
+      syncNow,
       setupOwner,
       signIn,
       signOut,
@@ -946,6 +1476,9 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
       workspace,
       isLoading,
       syncError,
+      lastSyncedAt,
+      isPersistentStorageGranted,
+      syncNow,
       setupOwner,
       signIn,
       signOut,

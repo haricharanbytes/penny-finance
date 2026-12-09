@@ -3,7 +3,9 @@ import type { Request, Response, NextFunction } from 'express';
 import { pruneExpiredSessions, readDb, writeDb } from './store.ts';
 
 const SESSION_COOKIE = 'alder_sid';
-const SESSION_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours
+const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7 days across devices
+const SESSION_SLIDING_WINDOW_MS = 6 * 24 * 60 * 60 * 1000; // Renew when < 6 days remaining
+const MAX_CONCURRENT_SESSIONS = 12;
 const RATE_WINDOW_MS = 15 * 60 * 1000; // 15 minutes
 const MAX_LOGIN_ATTEMPTS = 12;
 
@@ -136,9 +138,9 @@ export function createSession(username: string): string {
     username,
     expiresAt: Date.now() + SESSION_TTL_MS,
   });
-  // Keep at most 10 concurrent sessions for single owner
-  if (db.sessions.length > 10) {
-    db.sessions = db.sessions.slice(-10);
+  // Keep up to MAX_CONCURRENT_SESSIONS concurrent devices for single owner
+  if (db.sessions.length > MAX_CONCURRENT_SESSIONS) {
+    db.sessions = db.sessions.slice(-MAX_CONCURRENT_SESSIONS);
   }
   writeDb(db);
   return token;
@@ -222,9 +224,14 @@ export function getAuthenticatedSession(req: Request): { username: string; token
   if (!token) return null;
   const db = readDb();
   pruneExpiredSessions(db);
+  const now = Date.now();
   const tokenHash = sha256Hex(token);
-  const match = db.sessions.find((s) => s.tokenHash === tokenHash && s.expiresAt > Date.now());
+  const match = db.sessions.find((s) => s.tokenHash === tokenHash && s.expiresAt > now);
   if (!match) return null;
+  if (match.expiresAt - now < SESSION_SLIDING_WINDOW_MS) {
+    match.expiresAt = now + SESSION_TTL_MS;
+    writeDb(db);
+  }
   return { username: match.username, token };
 }
 
