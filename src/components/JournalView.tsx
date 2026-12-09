@@ -189,7 +189,9 @@ export function JournalView() {
       {entries.length === 0 ? (
         <div className="p-12 rounded-xl bg-white dark:bg-[#1A1A18] border border-[#E7E5E0] dark:border-[#2A2A27] text-center space-y-3">
           <p className="text-sm text-[#78716C] dark:text-[#A8A29E]">
-            No journal entries found. Document a milestone, meaningful purchase, or daily note.
+            {workspace.journal.length === 0
+              ? 'No journal entries yet. Start by documenting a daily activity, purchase note, or milestone.'
+              : 'No journal entries match your current filters.'}
           </p>
           <button
             type="button"

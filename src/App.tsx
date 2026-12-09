@@ -18,6 +18,8 @@ import {
   Sun,
   Moon,
   LogOut,
+  HandCoins,
+  Wallet,
 } from 'lucide-react';
 import { AnimatePresence, motion } from 'motion/react';
 import type { NavigationView, Transaction, TransactionType } from './types/finance';
@@ -33,14 +35,18 @@ import { JournalView } from './components/JournalView';
 import { CalendarView } from './components/CalendarView';
 import { ReportsView } from './components/ReportsView';
 import { SettingsView } from './components/SettingsView';
+import { LoansView } from './components/LoansView';
+import { MonthlySalaryView } from './components/MonthlySalaryView';
 import { TransactionModal } from './components/TransactionModal';
 
 const NAV_ITEMS: { id: NavigationView; label: string; icon: React.ComponentType<{ className?: string }> }[] = [
   { id: 'dashboard', label: 'Dashboard', icon: LayoutDashboard },
+  { id: 'monthly', label: 'Monthly Salary', icon: Wallet },
   { id: 'transactions', label: 'Transactions', icon: ArrowLeftRight },
   { id: 'budgets', label: 'Budgets', icon: PieChart },
   { id: 'analytics', label: 'Analytics', icon: BarChart3 },
   { id: 'subscriptions', label: 'Bills & Recurring', icon: Repeat },
+  { id: 'loans', label: 'Loans & Borrowings', icon: HandCoins },
   { id: 'goals', label: 'Goals & Savings', icon: Target },
   { id: 'journal', label: 'Activity Journal', icon: BookOpen },
   { id: 'calendar', label: 'Calendar', icon: Calendar },
@@ -268,17 +274,27 @@ function WorkspaceShell() {
                 <DashboardView
                   onNavigate={handleNavClick}
                   onAddTransaction={() => openAddTransaction('expense')}
+                  onAddIncome={() => openAddTransaction('income')}
+                />
+              )}
+              {activeView === 'monthly' && (
+                <MonthlySalaryView
+                  onAddTransaction={openAddTransaction}
+                  onEditTransaction={openEditTransaction}
+                  onNavigate={handleNavClick}
                 />
               )}
               {activeView === 'transactions' && (
                 <TransactionsView
                   onAddTransaction={(t) => openAddTransaction(t ?? 'expense')}
                   onEditTransaction={openEditTransaction}
+                  onManageLoans={() => handleNavClick('loans')}
                 />
               )}
               {activeView === 'budgets' && <BudgetsView />}
               {activeView === 'analytics' && <AnalyticsView />}
               {activeView === 'subscriptions' && <SubscriptionsView />}
+              {activeView === 'loans' && <LoansView />}
               {activeView === 'goals' && <GoalsView />}
               {activeView === 'journal' && <JournalView />}
               {activeView === 'calendar' && (

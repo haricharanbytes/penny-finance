@@ -214,7 +214,12 @@ const AUTO_CATEGORY_RULES: KeywordRule[] = [
   {
     categoryId: 'cat-salary',
     type: 'income',
-    keywords: ['salary', 'payroll', 'paycheck', 'stipend', 'bonus', 'neft salary', 'credited'],
+    keywords: ['salary', 'payroll', 'paycheck', 'stipend', 'neft salary', 'credited'],
+  },
+  {
+    categoryId: 'cat-bonus',
+    type: 'income',
+    keywords: ['bonus', 'incentive', 'appraisal', 'variable pay', 'referral bonus'],
   },
   {
     categoryId: 'cat-freelance',
@@ -227,48 +232,62 @@ const AUTO_CATEGORY_RULES: KeywordRule[] = [
     keywords: ['dividend', 'interest', 'fd maturity', 'zerodha', 'groww', 'kuvera', 'mutual fund', 'ppf', 'nifty'],
   },
   {
-    categoryId: 'cat-housing',
+    categoryId: 'cat-rent',
     type: 'expense',
     keywords: ['rent', 'maintenance', 'society', 'nobroker', 'pg', 'hostel', 'house rent', 'flat', 'brokerage'],
   },
   {
     categoryId: 'cat-emi',
     type: 'expense',
-    keywords: ['emi', 'loan', 'home loan', 'car loan', 'bajaj finserv', 'nach', 'ecs'],
+    keywords: ['emi', 'installment', 'home loan', 'car loan', 'bajaj finserv', 'nach', 'ecs'],
   },
   {
     categoryId: 'cat-food',
     type: 'expense',
     keywords: [
-      'swiggy', 'zomato', 'zepto', 'blinkit', 'bigbasket', 'instamart', 'dmart', 'reliance fresh',
-      'grocery', 'groceries', 'supermarket', 'kirana', 'chai', 'coffee', 'third wave', 'blue tokai',
-      'starbucks', 'restaurant', 'dinner', 'lunch', 'breakfast', 'biryani', 'cafe', 'bakery', 'darshini',
-      'whole foods', 'trader joe',
+      'swiggy', 'zomato', 'chai', 'coffee', 'third wave', 'blue tokai', 'starbucks',
+      'restaurant', 'dinner', 'lunch', 'breakfast', 'biryani', 'cafe', 'bakery', 'darshini', 'dining', 'food',
     ],
   },
   {
-    categoryId: 'cat-transport',
+    categoryId: 'cat-groceries',
+    type: 'expense',
+    keywords: [
+      'zepto', 'blinkit', 'bigbasket', 'instamart', 'dmart', 'reliance fresh', 'grocery', 'groceries',
+      'supermarket', 'kirana', 'amazon', 'flipkart', 'myntra', 'nykaa', 'ajio', 'meesho', 'croma',
+      'decathlon', 'ikea', 'zara', 'uniqlo', 'westside', 'tata cliq', 'shopping', 'clothing', 'electronics',
+    ],
+  },
+  {
+    categoryId: 'cat-fuel',
     type: 'expense',
     keywords: [
       'uber', 'ola', 'rapido', 'namma yatri', 'metro', 'bmrc', 'dmrc', 'irctc', 'petrol', 'diesel',
-      'fuel', 'hpcl', 'iocl', 'bpcl', 'fastag', 'toll', 'parking', 'auto', 'cab',
+      'fuel', 'hpcl', 'iocl', 'bpcl', 'fastag', 'toll', 'parking', 'auto', 'cab', 'indigo', 'redbus', 'train',
     ],
   },
   {
     categoryId: 'cat-utilities',
     type: 'expense',
     keywords: [
-      'jiofiber', 'jio', 'airtel', 'act fibernet', 'vi', 'bsnl', 'bescom', 'tata power', 'adani electricity',
-      'mahavitaran', 'indane', 'hp gas', 'bharat gas', 'water bill', 'electricity', 'broadband', 'recharge',
-      'dth', 'internet', 'mobile bill', 'gas bill',
+      'bescom', 'tata power', 'adani electricity', 'mahavitaran', 'indane', 'hp gas', 'bharat gas',
+      'water bill', 'electricity', 'gas bill', 'power bill', 'cylinder',
     ],
   },
   {
-    categoryId: 'cat-subscriptions',
+    categoryId: 'cat-mobile',
     type: 'expense',
     keywords: [
-      'netflix', 'spotify', 'hotstar', 'jiohotstar', 'prime', 'youtube', 'icloud', 'apple one',
-      'notion', 'figma', 'github', 'sony liv', 'zee5', 'subscription', 'times prime', 'adobe',
+      'jiofiber', 'jio', 'airtel', 'act fibernet', 'vi', 'bsnl', 'broadband', 'recharge',
+      'dth', 'internet', 'mobile bill', 'wifi', 'prepaid', 'postpaid',
+    ],
+  },
+  {
+    categoryId: 'cat-movies',
+    type: 'expense',
+    keywords: [
+      'netflix', 'spotify', 'hotstar', 'jiohotstar', 'prime', 'youtube', 'pvr', 'inox', 'bookmyshow',
+      'movie', 'movies', 'cinema', 'concert', 'sony liv', 'zee5', 'entertainment', 'gaming', 'playstation',
     ],
   },
   {
@@ -276,23 +295,7 @@ const AUTO_CATEGORY_RULES: KeywordRule[] = [
     type: 'expense',
     keywords: [
       'apollo', '1mg', 'pharmeasy', 'netmeds', 'cult', 'cult.fit', 'gym', 'doctor', 'hospital',
-      'clinic', 'dentist', 'pharmacy', 'diagnostic', 'thyrocare', 'lal pathlabs', 'health', 'yoga',
-    ],
-  },
-  {
-    categoryId: 'cat-shopping',
-    type: 'expense',
-    keywords: [
-      'amazon', 'flipkart', 'myntra', 'nykaa', 'ajio', 'meesho', 'croma', 'reliance digital',
-      'decathlon', 'ikea', 'zara', 'uniqlo', 'westside', 'tata cliq', 'clothing', 'electronics',
-    ],
-  },
-  {
-    categoryId: 'cat-travel',
-    type: 'expense',
-    keywords: [
-      'indigo', 'air india', 'vistara', 'akasa', 'makemytrip', 'goibibo', 'cleartrip', 'airbnb',
-      'oyo', 'hotel', 'flight', 'resort', 'redbus', 'train',
+      'clinic', 'dentist', 'pharmacy', 'diagnostic', 'thyrocare', 'lal pathlabs', 'health', 'medical', 'yoga',
     ],
   },
 ];
@@ -444,14 +447,17 @@ export function computeDashboardMetrics(
   timeframe: TimeframeFilter,
   referenceDate: Date = getIstReferenceDate()
 ): DashboardMetrics {
+  // Available funds (totalBalance) includes ALL inflows & outflows, including loan borrowings, repayments, lendings & recoveries
   const totalBalance = transactions.reduce(
     (sum, tx) => sum + (tx.type === 'income' ? tx.amount : -tx.amount),
     0
   );
 
+  // Operating income & expenses exclude principal loan flows (tx.loanFlow) so repayments are NEVER double-counted as expenses or income
+  const operatingTx = transactions.filter((tx) => !tx.loanFlow);
   const { start, end, prevStart, prevEnd } = getTimeframeBounds(timeframe, referenceDate);
-  const currentTx = filterTransactionsByRange(transactions, start, end);
-  const prevTx = filterTransactionsByRange(transactions, prevStart, prevEnd);
+  const currentTx = filterTransactionsByRange(operatingTx, start, end);
+  const prevTx = filterTransactionsByRange(operatingTx, prevStart, prevEnd);
 
   const periodIncome = currentTx
     .filter((tx) => tx.type === 'income')
@@ -489,7 +495,7 @@ export function evaluateBudgets(
   monthKey: string
 ): BudgetEvaluation[] {
   const monthExpenses = transactions.filter(
-    (tx) => tx.type === 'expense' && getMonthKey(tx.date) === monthKey
+    (tx) => tx.type === 'expense' && !tx.loanFlow && getMonthKey(tx.date) === monthKey
   );
 
   return budgets
@@ -531,7 +537,7 @@ export function computeMonthlySeries(
     const d = new Date(referenceDate.getFullYear(), referenceDate.getMonth() - i, 1);
     const key = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
     const label = d.toLocaleDateString('en-IN', { month: 'short' });
-    const monthTx = transactions.filter((tx) => getMonthKey(tx.date) === key);
+    const monthTx = transactions.filter((tx) => !tx.loanFlow && getMonthKey(tx.date) === key);
     const income = monthTx
       .filter((tx) => tx.type === 'income')
       .reduce((sum, tx) => sum + tx.amount, 0);
@@ -559,7 +565,7 @@ export function computeFinancialYearSeries(
     const d = new Date(fyStartYear, 3 + offset, 1);
     const key = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
     const label = d.toLocaleDateString('en-IN', { month: 'short' });
-    const monthTx = transactions.filter((tx) => getMonthKey(tx.date) === key);
+    const monthTx = transactions.filter((tx) => !tx.loanFlow && getMonthKey(tx.date) === key);
     const income = monthTx
       .filter((tx) => tx.type === 'income')
       .reduce((sum, tx) => sum + tx.amount, 0);
@@ -582,7 +588,7 @@ export function computeCategoryBreakdown(
   categories: Category[],
   type: TransactionType = 'expense'
 ): { categoryId: string; name: string; color: string; amount: number; share: number; count: number }[] {
-  const filtered = transactions.filter((tx) => tx.type === type);
+  const filtered = transactions.filter((tx) => tx.type === type && !tx.loanFlow);
   const total = filtered.reduce((sum, tx) => sum + tx.amount, 0);
   const grouped = new Map<string, { amount: number; count: number }>();
 
@@ -778,6 +784,27 @@ export function validateWorkspaceImport(raw: unknown): WorkspaceData | null {
   }
   return {
     ...(data as WorkspaceData),
+    loans: Array.isArray(data.loans) ? data.loans : [],
+    salaryConfig:
+      data.salaryConfig && typeof data.salaryConfig === 'object'
+        ? {
+            fixedAmount: Math.max(0, Number(data.salaryConfig.fixedAmount) || 0),
+            payDay: Math.max(1, Math.min(31, Math.round(Number(data.salaryConfig.payDay) || 1))),
+            source: typeof data.salaryConfig.source === 'string' ? data.salaryConfig.source : '',
+            paymentMethod:
+              typeof data.salaryConfig.paymentMethod === 'string' && data.salaryConfig.paymentMethod
+                ? data.salaryConfig.paymentMethod
+                : 'Bank Transfer',
+            notes: typeof data.salaryConfig.notes === 'string' ? data.salaryConfig.notes : '',
+          }
+        : {
+            fixedAmount: 0,
+            payDay: 1,
+            source: '',
+            paymentMethod: 'Bank Transfer',
+            notes: '',
+          },
+    salaryHistory: Array.isArray(data.salaryHistory) ? data.salaryHistory : [],
     settings: {
       ...data.settings,
       currency: 'INR',

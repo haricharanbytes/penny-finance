@@ -23,12 +23,42 @@ export const INDIAN_PAYMENT_METHODS: PaymentMethod[] = [
   'Net Banking',
 ];
 
+export type LoanDirection = 'borrowed' | 'lent';
+
+export type LoanCategory =
+  | 'Friend'
+  | 'Family'
+  | 'Bank Loan'
+  | 'Credit Line'
+  | 'Personal Due'
+  | 'Other';
+
+export const LOAN_CATEGORIES: LoanCategory[] = [
+  'Friend',
+  'Family',
+  'Bank Loan',
+  'Credit Line',
+  'Personal Due',
+  'Other',
+];
+
+export type LoanStatus = 'active' | 'overdue' | 'settled';
+
+export type LoanFlowType =
+  | 'borrow_in'
+  | 'repay_out'
+  | 'lend_out'
+  | 'receive_in'
+  | 'adjustment';
+
 export type NavigationView =
   | 'dashboard'
+  | 'monthly'
   | 'transactions'
   | 'budgets'
   | 'analytics'
   | 'subscriptions'
+  | 'loans'
   | 'goals'
   | 'journal'
   | 'calendar'
@@ -40,6 +70,7 @@ export interface Category {
   name: string;
   type: TransactionType;
   color: string;
+  icon?: string;
   isCustom?: boolean;
 }
 
@@ -55,6 +86,91 @@ export interface Transaction {
   recurrence: RecurrenceFrequency;
   paymentMethod: PaymentMethod | string;
   createdAt: string;
+  loanId?: string;
+  loanEventId?: string;
+  loanFlow?: LoanFlowType;
+  salaryRecordId?: string;
+  salaryMonthKey?: string;
+  recurringTemplateId?: string;
+  recurringMonthKey?: string;
+}
+
+export type SalaryStatus = 'pending' | 'received';
+
+export interface SalaryConfig {
+  fixedAmount: number;
+  payDay: number; // 1..31
+  source: string;
+  paymentMethod: PaymentMethod | string;
+  notes: string;
+}
+
+export interface SalaryRecord {
+  id: string;
+  monthKey: string; // YYYY-MM
+  amount: number;
+  source: string;
+  paymentDate: string; // YYYY-MM-DD (IST)
+  paymentMethod: PaymentMethod | string;
+  status: SalaryStatus;
+  receivedAt?: string;
+  linkedTransactionId?: string;
+  notes: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface LoanPayment {
+  id: string;
+  loanId: string;
+  amount: number;
+  date: string; // YYYY-MM-DD (IST)
+  paymentMethod: PaymentMethod | string;
+  notes: string;
+  balanceAfter: number;
+  linkedTransactionId?: string;
+  createdAt: string;
+}
+
+export interface LoanAuditEntry {
+  id: string;
+  loanId: string;
+  timestamp: string;
+  action:
+    | 'created'
+    | 'edited'
+    | 'payment_recorded'
+    | 'payment_deleted'
+    | 'manual_adjustment'
+    | 'settled'
+    | 'reopened';
+  summary: string;
+  deltaAmount?: number;
+  previousBalance?: number;
+  newBalance?: number;
+  reason?: string;
+}
+
+export interface LoanRecord {
+  id: string;
+  direction: LoanDirection;
+  counterparty: string;
+  category: LoanCategory;
+  principalAmount: number;
+  interestRate?: number; // optional annual %
+  interestAmount?: number; // optional fixed/accrued interest in INR
+  startDate: string; // YYYY-MM-DD (IST)
+  dueDate?: string; // YYYY-MM-DD (IST)
+  reminderDays: number;
+  description: string;
+  paymentMethod: PaymentMethod | string;
+  syncToFunds: boolean;
+  allowNegativeBalance?: boolean;
+  linkedTransactionId?: string;
+  payments: LoanPayment[];
+  auditLog: LoanAuditEntry[];
+  createdAt: string;
+  updatedAt: string;
 }
 
 export interface Budget {
@@ -75,6 +191,7 @@ export interface Subscription {
   autoPay: boolean;
   status: 'active' | 'paused';
   notes: string;
+  paidMonths?: string[]; // YYYY-MM keys already recorded to prevent duplicates
 }
 
 export interface SavingsGoal {
@@ -121,6 +238,9 @@ export interface WorkspaceData {
   subscriptions: Subscription[];
   goals: SavingsGoal[];
   journal: JournalEntry[];
+  loans: LoanRecord[];
+  salaryConfig?: SalaryConfig;
+  salaryHistory?: SalaryRecord[];
 }
 
 export interface AuthStatusResponse {

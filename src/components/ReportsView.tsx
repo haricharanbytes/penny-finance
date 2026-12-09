@@ -61,10 +61,10 @@ export function ReportsView() {
       : `${activeFy.label} (${formatIndianDate(activeFy.startIso)} – ${formatIndianDate(activeFy.endIso)})`;
 
   const totalIncome = reportTx
-    .filter((t) => t.type === 'income')
+    .filter((t) => !t.loanFlow && t.type === 'income')
     .reduce((s, t) => s + t.amount, 0);
   const totalExpenses = reportTx
-    .filter((t) => t.type === 'expense')
+    .filter((t) => !t.loanFlow && t.type === 'expense')
     .reduce((s, t) => s + t.amount, 0);
   const netSavings = totalIncome - totalExpenses;
   const savingsRate = totalIncome > 0 ? Math.round((netSavings / totalIncome) * 100) : 0;

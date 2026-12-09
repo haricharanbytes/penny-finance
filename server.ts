@@ -21,8 +21,26 @@ import {
   verifyOwnerLogin,
   verifyPasswordScrypt,
 } from './server/auth.ts';
-import { readDb, writeDb } from './server/store.ts';
-import { createEmptyWorkspace, createSeedWorkspace } from './src/data/seedData.ts';
+import { readDb, runDbTransaction, writeDb } from './server/store.ts';
+import {
+  adjustLoanBalanceTx,
+  createLoanTx,
+  deleteLoanPaymentTx,
+  deleteLoanTx,
+  LoanTransactionError,
+  manualFundsCorrectionTx,
+  recordLoanPaymentTx,
+  updateLoanTx,
+} from './server/loanEngine.ts';
+import {
+  deleteSalaryRecordTx,
+  markSalaryReceivedTx,
+  recordRecurringForMonthTx,
+  SalaryTransactionError,
+  saveSalaryConfigTx,
+  upsertSalaryRecordTx,
+} from './server/salaryEngine.ts';
+import { createEmptyWorkspace } from './src/data/seedData.ts';
 import { validateWorkspaceImport } from './src/utils/finance.ts';
 
 const PORT = Number(process.env.PORT) || 3000;
@@ -92,7 +110,7 @@ async function startServer() {
       createdAt: nowIso,
       updatedAt: nowIso,
     };
-    db.workspace = createSeedWorkspace(displayName, '');
+    db.workspace = createEmptyWorkspace(displayName, '');
     writeDb(db);
 
     const token = createSession(username);
@@ -217,15 +235,6 @@ async function startServer() {
     res.json({ workspace: db.workspace });
   });
 
-  app.post('/api/workspace/reset-sample', requireCsrfHeader, requireAuth, (_req, res) => {
-    const db = readDb();
-    const currentName = db.workspace.profile.name || db.owner?.username || 'Personal Ledger';
-    const currentEmail = db.workspace.profile.email || '';
-    db.workspace = createSeedWorkspace(currentName, currentEmail);
-    writeDb(db);
-    res.json({ workspace: db.workspace });
-  });
-
   app.post('/api/workspace/clear', requireCsrfHeader, requireAuth, (_req, res) => {
     const db = readDb();
     const currentName = db.workspace.profile.name || db.owner?.username || 'Personal Ledger';
@@ -233,6 +242,171 @@ async function startServer() {
     db.workspace = createEmptyWorkspace(currentName, currentEmail);
     writeDb(db);
     res.json({ workspace: db.workspace });
+  });
+
+  // ── Transactional Loan & Debt Management Routes ─────────────────────────
+
+  const handleLoanError = (res: express.Response, err: unknown) => {
+    if (err instanceof LoanTransactionError) {
+      res.status(err.status).json({ error: err.message });
+      return;
+    }
+    res.status(500).json({ error: 'Unable to complete loan transaction.' });
+  };
+
+  app.post('/api/loans', requireCsrfHeader, requireAuth, (req, res) => {
+    try {
+      const result = runDbTransaction((draft) => {
+        const loan = createLoanTx(draft, req.body ?? {});
+        return { loan, workspace: draft.workspace };
+      });
+      res.status(201).json(result);
+    } catch (err) {
+      handleLoanError(res, err);
+    }
+  });
+
+  app.post('/api/loans/funds-correction', requireCsrfHeader, requireAuth, (req, res) => {
+    try {
+      const result = runDbTransaction((draft) => {
+        const transaction = manualFundsCorrectionTx(draft, req.body ?? {});
+        return { transaction, workspace: draft.workspace };
+      });
+      res.status(201).json(result);
+    } catch (err) {
+      handleLoanError(res, err);
+    }
+  });
+
+  app.put('/api/loans/:id', requireCsrfHeader, requireAuth, (req, res) => {
+    try {
+      const result = runDbTransaction((draft) => {
+        const loan = updateLoanTx(draft, req.params.id, req.body ?? {});
+        return { loan, workspace: draft.workspace };
+      });
+      res.json(result);
+    } catch (err) {
+      handleLoanError(res, err);
+    }
+  });
+
+  app.delete('/api/loans/:id', requireCsrfHeader, requireAuth, (req, res) => {
+    try {
+      const removeLinked = req.query.keepTransactions !== 'true';
+      const result = runDbTransaction((draft) => {
+        deleteLoanTx(draft, req.params.id, removeLinked);
+        return { workspace: draft.workspace };
+      });
+      res.json(result);
+    } catch (err) {
+      handleLoanError(res, err);
+    }
+  });
+
+  app.post('/api/loans/:id/payments', requireCsrfHeader, requireAuth, (req, res) => {
+    try {
+      const result = runDbTransaction((draft) => {
+        const { loan, payment } = recordLoanPaymentTx(draft, req.params.id, req.body ?? {});
+        return { loan, payment, workspace: draft.workspace };
+      });
+      res.status(201).json(result);
+    } catch (err) {
+      handleLoanError(res, err);
+    }
+  });
+
+  app.delete('/api/loans/:id/payments/:paymentId', requireCsrfHeader, requireAuth, (req, res) => {
+    try {
+      const result = runDbTransaction((draft) => {
+        const loan = deleteLoanPaymentTx(draft, req.params.id, req.params.paymentId);
+        return { loan, workspace: draft.workspace };
+      });
+      res.json(result);
+    } catch (err) {
+      handleLoanError(res, err);
+    }
+  });
+
+  app.post('/api/loans/:id/adjust', requireCsrfHeader, requireAuth, (req, res) => {
+    try {
+      const result = runDbTransaction((draft) => {
+        const loan = adjustLoanBalanceTx(draft, req.params.id, req.body ?? {});
+        return { loan, workspace: draft.workspace };
+      });
+      res.json(result);
+    } catch (err) {
+      handleLoanError(res, err);
+    }
+  });
+
+  // ── Transactional Monthly Salary & Recurring Expense Routes ─────────────
+
+  const handleSalaryError = (res: express.Response, err: unknown) => {
+    if (err instanceof SalaryTransactionError) {
+      res.status(err.status).json({ error: err.message });
+      return;
+    }
+    res.status(500).json({ error: 'Unable to complete salary or recurring expense update.' });
+  };
+
+  app.put('/api/salary/config', requireCsrfHeader, requireAuth, (req, res) => {
+    try {
+      const result = runDbTransaction((draft) => {
+        const salaryConfig = saveSalaryConfigTx(draft, req.body ?? {});
+        return { salaryConfig, workspace: draft.workspace };
+      });
+      res.json(result);
+    } catch (err) {
+      handleSalaryError(res, err);
+    }
+  });
+
+  app.post('/api/salary/records', requireCsrfHeader, requireAuth, (req, res) => {
+    try {
+      const result = runDbTransaction((draft) => {
+        const record = upsertSalaryRecordTx(draft, req.body ?? {});
+        return { record, workspace: draft.workspace };
+      });
+      res.status(201).json(result);
+    } catch (err) {
+      handleSalaryError(res, err);
+    }
+  });
+
+  app.post('/api/salary/records/:id/mark-received', requireCsrfHeader, requireAuth, (req, res) => {
+    try {
+      const result = runDbTransaction((draft) => {
+        const record = markSalaryReceivedTx(draft, req.params.id, req.body ?? {});
+        return { record, workspace: draft.workspace };
+      });
+      res.json(result);
+    } catch (err) {
+      handleSalaryError(res, err);
+    }
+  });
+
+  app.delete('/api/salary/records/:id', requireCsrfHeader, requireAuth, (req, res) => {
+    try {
+      const result = runDbTransaction((draft) => {
+        deleteSalaryRecordTx(draft, req.params.id);
+        return { workspace: draft.workspace };
+      });
+      res.json(result);
+    } catch (err) {
+      handleSalaryError(res, err);
+    }
+  });
+
+  app.post('/api/recurring/:id/record-month', requireCsrfHeader, requireAuth, (req, res) => {
+    try {
+      const result = runDbTransaction((draft) => {
+        const transaction = recordRecurringForMonthTx(draft, req.params.id, req.body ?? {});
+        return { transaction, workspace: draft.workspace };
+      });
+      res.status(201).json(result);
+    } catch (err) {
+      handleSalaryError(res, err);
+    }
   });
 
   // ── Frontend Asset Serving (Vite Dev Middleware / Prod Static) ──────────

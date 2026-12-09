@@ -13,6 +13,12 @@ import type {
   Budget,
   Category,
   JournalEntry,
+  LoanCategory,
+  LoanDirection,
+  LoanRecord,
+  SalaryConfig,
+  SalaryRecord,
+  SalaryStatus,
   SavingsGoal,
   Subscription,
   Transaction,
@@ -20,6 +26,107 @@ import type {
   WorkspaceData,
 } from '../types/finance';
 import { advanceDueDate, getTodayIstIso } from '../utils/finance';
+
+export interface LoanActionResult {
+  ok: boolean;
+  error?: string;
+  loan?: LoanRecord;
+}
+
+export interface CreateLoanInput {
+  requestId?: string;
+  direction: LoanDirection;
+  counterparty: string;
+  category: LoanCategory;
+  principalAmount: number;
+  interestRate?: number;
+  interestAmount?: number;
+  startDate: string;
+  dueDate?: string;
+  reminderDays?: number;
+  description?: string;
+  paymentMethod?: string;
+  syncToFunds?: boolean;
+  allowNegativeBalance?: boolean;
+}
+
+export interface UpdateLoanInput {
+  counterparty?: string;
+  category?: LoanCategory;
+  principalAmount?: number;
+  interestRate?: number | null;
+  interestAmount?: number | null;
+  startDate?: string;
+  dueDate?: string | null;
+  reminderDays?: number;
+  description?: string;
+  paymentMethod?: string;
+  allowNegativeBalance?: boolean;
+  reason?: string;
+}
+
+export interface RecordLoanPaymentInput {
+  requestId?: string;
+  amount: number;
+  date: string;
+  paymentMethod?: string;
+  notes?: string;
+  syncToFunds?: boolean;
+  allowOverpayment?: boolean;
+}
+
+export interface AdjustLoanBalanceInput {
+  requestId?: string;
+  mode: 'delta' | 'set_balance';
+  amount: number;
+  reason: string;
+  date?: string;
+  paymentMethod?: string;
+  syncToFunds?: boolean;
+  allowNegativeBalance?: boolean;
+}
+
+export interface ManualFundsCorrectionInput {
+  requestId?: string;
+  direction: 'increase' | 'decrease';
+  amount: number;
+  date?: string;
+  paymentMethod?: string;
+  reason: string;
+}
+
+export interface SalaryActionResult {
+  ok: boolean;
+  error?: string;
+  record?: SalaryRecord;
+  salaryConfig?: SalaryConfig;
+}
+
+export interface SaveSalaryConfigInput {
+  fixedAmount: number;
+  payDay: number;
+  source?: string;
+  paymentMethod?: string;
+  notes?: string;
+}
+
+export interface UpsertSalaryRecordInput {
+  id?: string;
+  monthKey: string;
+  amount: number;
+  source: string;
+  paymentDate?: string;
+  paymentMethod?: string;
+  status: SalaryStatus;
+  notes?: string;
+}
+
+export interface MarkSalaryReceivedInput {
+  paymentDate?: string;
+  amount?: number;
+  paymentMethod?: string;
+  notes?: string;
+}
 
 interface FinanceContextValue {
   authStatus: AuthStatusResponse | null;
@@ -59,13 +166,42 @@ interface FinanceContextValue {
   deleteJournalEntry: (id: string) => void;
 
   addCategory: (cat: Omit<Category, 'id' | 'isCustom'>) => void;
+  updateCategory: (id: string, patch: Partial<Omit<Category, 'id' | 'type'>>) => void;
   deleteCategory: (id: string) => void;
 
   updateProfile: (patch: Partial<UserProfile>) => void;
   updateSettings: (patch: Partial<Omit<AppSettings, 'currency'>>) => void;
   importWorkspace: (data: WorkspaceData) => void;
-  resetToSampleData: () => Promise<void>;
   clearAllWorkspaceData: () => Promise<void>;
+
+  // Transactional Monthly Salary & Recurring Expenses (atomic server DB operations)
+  saveSalaryConfig: (input: SaveSalaryConfigInput) => Promise<SalaryActionResult>;
+  upsertSalaryRecord: (input: UpsertSalaryRecordInput) => Promise<SalaryActionResult>;
+  markSalaryReceived: (
+    recordId: string,
+    input?: MarkSalaryReceivedInput
+  ) => Promise<SalaryActionResult>;
+  deleteSalaryRecord: (recordId: string) => Promise<SalaryActionResult>;
+  recordRecurringForMonth: (
+    subscriptionId: string,
+    monthKey: string,
+    date?: string
+  ) => Promise<SalaryActionResult>;
+
+  // Transactional Loan & Debt Management (atomic server DB operations)
+  createLoan: (input: CreateLoanInput) => Promise<LoanActionResult>;
+  updateLoan: (loanId: string, input: UpdateLoanInput) => Promise<LoanActionResult>;
+  deleteLoan: (loanId: string, keepTransactions?: boolean) => Promise<LoanActionResult>;
+  recordLoanPayment: (
+    loanId: string,
+    input: RecordLoanPaymentInput
+  ) => Promise<LoanActionResult>;
+  deleteLoanPayment: (loanId: string, paymentId: string) => Promise<LoanActionResult>;
+  adjustLoanBalance: (
+    loanId: string,
+    input: AdjustLoanBalanceInput
+  ) => Promise<LoanActionResult>;
+  manualFundsCorrection: (input: ManualFundsCorrectionInput) => Promise<LoanActionResult>;
 }
 
 const FinanceContext = createContext<FinanceContextValue | null>(null);
@@ -406,6 +542,18 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
       mutateWorkspace((prev) => {
         const sub = prev.subscriptions.find((s) => s.id === id);
         if (!sub) return prev;
+        const todayIso = getTodayIstIso();
+        const monthKey = todayIso.slice(0, 7);
+        // Prevent duplicate monthly recurring charges in the same month
+        if (
+          sub.frequency === 'monthly' &&
+          (sub.paidMonths?.includes(monthKey) ||
+            prev.transactions.some(
+              (t) => t.recurringTemplateId === sub.id && t.recurringMonthKey === monthKey
+            ))
+        ) {
+          return prev;
+        }
         const nextDue = advanceDueDate(sub.nextDueDate, sub.frequency);
         const loggedTx: Transaction = {
           id: makeId('tx'),
@@ -413,18 +561,26 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
           amount: sub.amount,
           type: 'expense',
           categoryId: sub.categoryId,
-          date: getTodayIstIso(),
+          date: todayIso,
           notes: `Recurring bill payment (${sub.frequency})`,
           tags: ['bill', 'recurring'],
           recurrence: sub.frequency,
           paymentMethod: sub.autoPay ? 'Bank Transfer' : 'UPI',
           createdAt: new Date().toISOString(),
+          recurringTemplateId: sub.id,
+          recurringMonthKey: monthKey,
         };
         return {
           ...prev,
           transactions: [loggedTx, ...prev.transactions],
           subscriptions: prev.subscriptions.map((s) =>
-            s.id === id ? { ...s, nextDueDate: nextDue } : s
+            s.id === id
+              ? {
+                  ...s,
+                  nextDueDate: nextDue,
+                  paidMonths: Array.from(new Set([...(s.paidMonths ?? []), monthKey])),
+                }
+              : s
           ),
         };
       });
@@ -479,7 +635,7 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
           title: `Savings Transfer — ${goal.name}`,
           amount,
           type: 'expense',
-          categoryId: 'cat-other-exp',
+          categoryId: 'cat-personal',
           date: getTodayIstIso(),
           notes: `Contribution toward ${goal.name}`,
           tags: ['savings', 'goal'],
@@ -551,12 +707,34 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
     [mutateWorkspace]
   );
 
-  const deleteCategory = useCallback(
-    (id: string) => {
+  const updateCategory = useCallback(
+    (id: string, patch: Partial<Omit<Category, 'id' | 'type'>>) => {
       mutateWorkspace((prev) => ({
         ...prev,
-        categories: prev.categories.filter((c) => c.id !== id || !c.isCustom),
+        categories: prev.categories.map((c) => (c.id === id ? { ...c, ...patch } : c)),
       }));
+    },
+    [mutateWorkspace]
+  );
+
+  const deleteCategory = useCallback(
+    (id: string) => {
+      mutateWorkspace((prev) => {
+        const target = prev.categories.find((c) => c.id === id);
+        if (!target || !target.isCustom) return prev;
+        const fallbackId = target.type === 'income' ? 'cat-other-inc' : 'cat-personal';
+        return {
+          ...prev,
+          categories: prev.categories.filter((c) => c.id !== id),
+          transactions: prev.transactions.map((tx) =>
+            tx.categoryId === id ? { ...tx, categoryId: fallbackId } : tx
+          ),
+          budgets: prev.budgets.filter((b) => b.categoryId !== id),
+          subscriptions: prev.subscriptions.map((s) =>
+            s.categoryId === id ? { ...s, categoryId: fallbackId } : s
+          ),
+        };
+      });
     },
     [mutateWorkspace]
   );
@@ -591,14 +769,6 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
     [mutateWorkspace]
   );
 
-  const resetToSampleData = useCallback(async () => {
-    const res = await apiFetch('/api/workspace/reset-sample', { method: 'POST' });
-    if (res.ok) {
-      const data = (await res.json()) as { workspace: WorkspaceData };
-      setWorkspace(data.workspace);
-    }
-  }, [apiFetch]);
-
   const clearAllWorkspaceData = useCallback(async () => {
     const res = await apiFetch('/api/workspace/clear', { method: 'POST' });
     if (res.ok) {
@@ -606,6 +776,155 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
       setWorkspace(data.workspace);
     }
   }, [apiFetch]);
+
+  const runLoanApi = useCallback(
+    async (url: string, method: string, body?: unknown): Promise<LoanActionResult> => {
+      try {
+        // Wait for any pending workspace saves so server state stays strictly serialized
+        await saveChainRef.current;
+        const res = await apiFetch(url, {
+          method,
+          body: body !== undefined ? JSON.stringify(body) : undefined,
+        });
+        if (res.status === 401) {
+          tokenRef.current = null;
+          setWorkspace(null);
+          setAuthStatus((prev) => (prev ? { ...prev, authenticated: false } : prev));
+          return { ok: false, error: 'Session expired. Please sign in again.' };
+        }
+        const data = (await res.json()) as {
+          workspace?: WorkspaceData;
+          loan?: LoanRecord;
+          error?: string;
+        };
+        if (!res.ok || !data.workspace) {
+          return { ok: false, error: data.error ?? 'Operation could not be completed.' };
+        }
+        setWorkspace(data.workspace);
+        setSyncError(null);
+        return { ok: true, loan: data.loan };
+      } catch {
+        return { ok: false, error: 'Network error while updating loan records.' };
+      }
+    },
+    [apiFetch]
+  );
+
+  const createLoan = useCallback(
+    (input: CreateLoanInput) => runLoanApi('/api/loans', 'POST', input),
+    [runLoanApi]
+  );
+
+  const updateLoan = useCallback(
+    (loanId: string, input: UpdateLoanInput) =>
+      runLoanApi(`/api/loans/${encodeURIComponent(loanId)}`, 'PUT', input),
+    [runLoanApi]
+  );
+
+  const deleteLoan = useCallback(
+    (loanId: string, keepTransactions = false) =>
+      runLoanApi(
+        `/api/loans/${encodeURIComponent(loanId)}?keepTransactions=${keepTransactions ? 'true' : 'false'}`,
+        'DELETE'
+      ),
+    [runLoanApi]
+  );
+
+  const recordLoanPayment = useCallback(
+    (loanId: string, input: RecordLoanPaymentInput) =>
+      runLoanApi(`/api/loans/${encodeURIComponent(loanId)}/payments`, 'POST', input),
+    [runLoanApi]
+  );
+
+  const deleteLoanPayment = useCallback(
+    (loanId: string, paymentId: string) =>
+      runLoanApi(
+        `/api/loans/${encodeURIComponent(loanId)}/payments/${encodeURIComponent(paymentId)}`,
+        'DELETE'
+      ),
+    [runLoanApi]
+  );
+
+  const adjustLoanBalance = useCallback(
+    (loanId: string, input: AdjustLoanBalanceInput) =>
+      runLoanApi(`/api/loans/${encodeURIComponent(loanId)}/adjust`, 'POST', input),
+    [runLoanApi]
+  );
+
+  const runSalaryApi = useCallback(
+    async (url: string, method: string, body?: unknown): Promise<SalaryActionResult> => {
+      try {
+        await saveChainRef.current;
+        const res = await apiFetch(url, {
+          method,
+          body: body !== undefined ? JSON.stringify(body) : undefined,
+        });
+        if (res.status === 401) {
+          tokenRef.current = null;
+          setWorkspace(null);
+          setAuthStatus((prev) => (prev ? { ...prev, authenticated: false } : prev));
+          return { ok: false, error: 'Session expired. Please sign in again.' };
+        }
+        const data = (await res.json()) as {
+          workspace?: WorkspaceData;
+          record?: SalaryRecord;
+          salaryConfig?: SalaryConfig;
+          error?: string;
+        };
+        if (!res.ok || !data.workspace) {
+          return { ok: false, error: data.error ?? 'Operation could not be completed.' };
+        }
+        setWorkspace(data.workspace);
+        setSyncError(null);
+        return { ok: true, record: data.record, salaryConfig: data.salaryConfig };
+      } catch {
+        return { ok: false, error: 'Network error while updating salary records.' };
+      }
+    },
+    [apiFetch]
+  );
+
+  const saveSalaryConfig = useCallback(
+    (input: SaveSalaryConfigInput) => runSalaryApi('/api/salary/config', 'PUT', input),
+    [runSalaryApi]
+  );
+
+  const upsertSalaryRecord = useCallback(
+    (input: UpsertSalaryRecordInput) => runSalaryApi('/api/salary/records', 'POST', input),
+    [runSalaryApi]
+  );
+
+  const markSalaryReceived = useCallback(
+    (recordId: string, input?: MarkSalaryReceivedInput) =>
+      runSalaryApi(
+        `/api/salary/records/${encodeURIComponent(recordId)}/mark-received`,
+        'POST',
+        input ?? {}
+      ),
+    [runSalaryApi]
+  );
+
+  const deleteSalaryRecord = useCallback(
+    (recordId: string) =>
+      runSalaryApi(`/api/salary/records/${encodeURIComponent(recordId)}`, 'DELETE'),
+    [runSalaryApi]
+  );
+
+  const recordRecurringForMonth = useCallback(
+    (subscriptionId: string, monthKey: string, date?: string) =>
+      runSalaryApi(
+        `/api/recurring/${encodeURIComponent(subscriptionId)}/record-month`,
+        'POST',
+        { monthKey, date }
+      ),
+    [runSalaryApi]
+  );
+
+  const manualFundsCorrection = useCallback(
+    (input: ManualFundsCorrectionInput) =>
+      runLoanApi('/api/loans/funds-correction', 'POST', input),
+    [runLoanApi]
+  );
 
   const value = useMemo<FinanceContextValue>(
     () => ({
@@ -631,12 +950,24 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
       upsertJournalEntry,
       deleteJournalEntry,
       addCategory,
+      updateCategory,
       deleteCategory,
       updateProfile,
       updateSettings,
       importWorkspace,
-      resetToSampleData,
       clearAllWorkspaceData,
+      saveSalaryConfig,
+      upsertSalaryRecord,
+      markSalaryReceived,
+      deleteSalaryRecord,
+      recordRecurringForMonth,
+      createLoan,
+      updateLoan,
+      deleteLoan,
+      recordLoanPayment,
+      deleteLoanPayment,
+      adjustLoanBalance,
+      manualFundsCorrection,
     }),
     [
       authStatus,
@@ -661,12 +992,24 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
       upsertJournalEntry,
       deleteJournalEntry,
       addCategory,
+      updateCategory,
       deleteCategory,
       updateProfile,
       updateSettings,
       importWorkspace,
-      resetToSampleData,
       clearAllWorkspaceData,
+      saveSalaryConfig,
+      upsertSalaryRecord,
+      markSalaryReceived,
+      deleteSalaryRecord,
+      recordRecurringForMonth,
+      createLoan,
+      updateLoan,
+      deleteLoan,
+      recordLoanPayment,
+      deleteLoanPayment,
+      adjustLoanBalance,
+      manualFundsCorrection,
     ]
   );
 

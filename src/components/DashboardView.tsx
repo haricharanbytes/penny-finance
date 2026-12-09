@@ -25,15 +25,25 @@ import {
   getIstReferenceDate,
   getTodayIstIso,
 } from '../utils/finance';
+import { computeLoanDashboardSummary, getLoanFlowLabel } from '../utils/loans';
+import { computeMonthlyOverview, isRecurringRecordedForMonth } from '../utils/monthly';
+import { FundsCorrectionModal } from './LoanModals';
 
 interface DashboardViewProps {
   onNavigate: (view: NavigationView) => void;
   onAddTransaction: () => void;
+  onAddIncome?: () => void;
 }
 
-export function DashboardView({ onNavigate, onAddTransaction }: DashboardViewProps) {
+export function DashboardView({
+  onNavigate,
+  onAddTransaction,
+  onAddIncome,
+}: DashboardViewProps) {
   const { workspace } = useFinance();
   const [timeframe, setTimeframe] = useState<TimeframeFilter>('monthly');
+  const [fundsModalOpen, setFundsModalOpen] = useState(false);
+  const [notice, setNotice] = useState<string | null>(null);
 
   const today = useMemo(() => getIstReferenceDate(), []);
   const todayIso = useMemo(() => getTodayIstIso(), []);
@@ -94,7 +104,17 @@ export function DashboardView({ onNavigate, onAddTransaction }: DashboardViewPro
       .slice(0, 4);
   }, [workspace, todayIso]);
 
-  if (!workspace || !metrics) return null;
+  const loanSummary = useMemo(() => {
+    if (!workspace) return null;
+    return computeLoanDashboardSummary(workspace.loans ?? [], todayIso);
+  }, [workspace, todayIso]);
+
+  const monthlyOverview = useMemo(() => {
+    if (!workspace) return null;
+    return computeMonthlyOverview(workspace, monthKey, today);
+  }, [workspace, monthKey, today]);
+
+  if (!workspace || !metrics || !monthlyOverview) return null;
 
   const { currency, hideBalances, theme } = workspace.settings;
   const isDark = theme === 'dark';
@@ -105,6 +125,13 @@ export function DashboardView({ onNavigate, onAddTransaction }: DashboardViewPro
   const recentTx = [...workspace.transactions]
     .sort((a, b) => b.date.localeCompare(a.date))
     .slice(0, 6);
+  const hasCashFlowData = monthlySeries.some((m) => m.income > 0 || m.expenses > 0);
+  const isFreshAccount = workspace.transactions.length === 0;
+
+  const showNotice = (msg: string) => {
+    setNotice(msg);
+    window.setTimeout(() => setNotice(null), 4000);
+  };
 
   return (
     <div className="space-y-8">
@@ -164,10 +191,31 @@ export function DashboardView({ onNavigate, onAddTransaction }: DashboardViewPro
         </div>
       )}
 
+      {notice && (
+        <div
+          role="status"
+          className="px-4 py-3 rounded-xl bg-[#F0FDF4] dark:bg-[#13261A] border border-[#BBF7D0] dark:border-[#214D30] text-xs text-[#15803D] dark:text-[#4ADE80] flex items-center gap-2"
+        >
+          <CheckCircle2 className="w-4 h-4 shrink-0" aria-hidden="true" />
+          <span>{notice}</span>
+        </div>
+      )}
+
       {/* 4-Column KPI Strip */}
       <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4" data-testid="kpi-strip">
         <div className="p-5 rounded-xl bg-white dark:bg-[#1A1A18] border border-[#E7E5E0] dark:border-[#2A2A27]">
-          <p className="text-xs font-medium text-[#78716C] dark:text-[#A8A29E]">Total Balance</p>
+          <div className="flex items-center justify-between gap-2">
+            <p className="text-xs font-medium text-[#78716C] dark:text-[#A8A29E]">
+              Total Available Balance
+            </p>
+            <button
+              type="button"
+              onClick={() => setFundsModalOpen(true)}
+              className="text-[11px] font-medium text-[#57534E] dark:text-[#A8A29E] hover:text-[#1C1917] dark:hover:text-[#F5F5F0] underline underline-offset-4 whitespace-nowrap"
+            >
+              {isFreshAccount ? 'Set opening balance' : 'Adjust funds'}
+            </button>
+          </div>
           <p
             data-testid="kpi-balance"
             className="mt-2 font-mono text-2xl font-semibold tabular-nums tracking-tight text-[#1C1917] dark:text-[#F5F5F0]"
@@ -175,22 +223,51 @@ export function DashboardView({ onNavigate, onAddTransaction }: DashboardViewPro
             {formatCurrency(metrics.totalBalance, currency, hideBalances)}
           </p>
           <p className="mt-2 text-xs text-[#78716C] dark:text-[#A8A29E]">
-            All-time net ledger position
+            {isFreshAccount ? 'Enter opening balance or salary' : 'Synced ledger + loan cashflows'}
           </p>
         </div>
 
         <div className="p-5 rounded-xl bg-white dark:bg-[#1A1A18] border border-[#E7E5E0] dark:border-[#2A2A27]">
-          <p className="text-xs font-medium text-[#78716C] dark:text-[#A8A29E]">
-            {activeTimeframeLabel} Income
-          </p>
+          <div className="flex items-center justify-between gap-2">
+            <p className="text-xs font-medium text-[#78716C] dark:text-[#A8A29E]">
+              {timeframe === 'monthly' ? 'Salary Received This Month' : `${activeTimeframeLabel} Income`}
+            </p>
+            {timeframe === 'monthly' && (
+              <button
+                type="button"
+                onClick={() => onNavigate('monthly')}
+                className="text-[11px] font-medium text-[#57534E] dark:text-[#A8A29E] hover:text-[#1C1917] dark:hover:text-[#F5F5F0] underline underline-offset-4 whitespace-nowrap"
+              >
+                Manage
+              </button>
+            )}
+          </div>
           <p
             data-testid="kpi-income"
             className="mt-2 font-mono text-2xl font-semibold tabular-nums tracking-tight text-[#15803D] dark:text-[#4ADE80]"
           >
-            {formatCurrency(metrics.periodIncome, currency, hideBalances)}
+            {formatCurrency(
+              timeframe === 'monthly' ? monthlyOverview.salaryReceived : metrics.periodIncome,
+              currency,
+              hideBalances
+            )}
           </p>
-          <p className="mt-2 text-xs text-[#78716C] dark:text-[#A8A29E] flex items-center gap-1">
-            {metrics.incomeDeltaPct !== null ? (
+          <p className="mt-2 text-xs text-[#78716C] dark:text-[#A8A29E] flex items-center gap-1 truncate">
+            {timeframe === 'monthly' ? (
+              monthlyOverview.salaryPending > 0 ? (
+                <span className="text-[#92400E] dark:text-[#FCD34D]">
+                  {formatCurrency(monthlyOverview.salaryPending, currency, hideBalances)} pending credit
+                </span>
+              ) : monthlyOverview.additionalIncome > 0 ? (
+                <span>
+                  + {formatCurrency(monthlyOverview.additionalIncome, currency, hideBalances)} additional income
+                </span>
+              ) : monthlyOverview.salaryReceived > 0 ? (
+                <span>Credited to available funds</span>
+              ) : (
+                <span>Set monthly salary in Monthly Salary</span>
+              )
+            ) : metrics.incomeDeltaPct !== null ? (
               <>
                 <ArrowUpRight className="w-3.5 h-3.5 text-[#15803D] dark:text-[#4ADE80]" aria-hidden="true" />
                 <span>
@@ -206,7 +283,7 @@ export function DashboardView({ onNavigate, onAddTransaction }: DashboardViewPro
 
         <div className="p-5 rounded-xl bg-white dark:bg-[#1A1A18] border border-[#E7E5E0] dark:border-[#2A2A27]">
           <p className="text-xs font-medium text-[#78716C] dark:text-[#A8A29E]">
-            {activeTimeframeLabel} Expenses
+            {timeframe === 'monthly' ? 'Total Spent This Month' : `${activeTimeframeLabel} Expenses`}
           </p>
           <p
             data-testid="kpi-expenses"
@@ -215,7 +292,11 @@ export function DashboardView({ onNavigate, onAddTransaction }: DashboardViewPro
             {formatCurrency(metrics.periodExpenses, currency, hideBalances)}
           </p>
           <p className="mt-2 text-xs text-[#78716C] dark:text-[#A8A29E] flex items-center gap-1">
-            {metrics.expenseDeltaPct !== null ? (
+            {timeframe === 'monthly' && monthlyOverview.salaryReceived > 0 ? (
+              <span className="tabular-nums">
+                {monthlyOverview.salarySpentPct}% of salary spent
+              </span>
+            ) : metrics.expenseDeltaPct !== null ? (
               <>
                 <ArrowDownRight className="w-3.5 h-3.5 text-[#78716C]" aria-hidden="true" />
                 <span>
@@ -230,19 +311,33 @@ export function DashboardView({ onNavigate, onAddTransaction }: DashboardViewPro
         </div>
 
         <div className="p-5 rounded-xl bg-white dark:bg-[#1A1A18] border border-[#E7E5E0] dark:border-[#2A2A27]">
-          <p className="text-xs font-medium text-[#78716C] dark:text-[#A8A29E]">Net Savings</p>
+          <p className="text-xs font-medium text-[#78716C] dark:text-[#A8A29E]">
+            {timeframe === 'monthly' ? 'Remaining Monthly Funds' : 'Net Savings'}
+          </p>
           <p
             data-testid="kpi-savings"
             className={`mt-2 font-mono text-2xl font-semibold tabular-nums tracking-tight ${
-              metrics.periodSavings >= 0
+              (timeframe === 'monthly' ? monthlyOverview.remainingMonthlyFunds : metrics.periodSavings) >= 0
                 ? 'text-[#1C1917] dark:text-[#F5F5F0]'
                 : 'text-[#B91C1C] dark:text-[#FCA5A5]'
             }`}
           >
-            {formatCurrency(metrics.periodSavings, currency, hideBalances)}
+            {formatCurrency(
+              timeframe === 'monthly' ? monthlyOverview.remainingMonthlyFunds : metrics.periodSavings,
+              currency,
+              hideBalances
+            )}
           </p>
-          <p className="mt-2 text-xs text-[#78716C] dark:text-[#A8A29E] tabular-nums">
-            {metrics.periodIncome > 0 ? `${metrics.savingsRate}% savings rate` : 'Add income to track rate'}
+          <p className="mt-2 text-xs text-[#78716C] dark:text-[#A8A29E] tabular-nums truncate">
+            {timeframe === 'monthly'
+              ? monthlyOverview.totalMonthlyIncome > 0
+                ? `Savings: ${formatCurrency(monthlyOverview.savingsAmount, currency, hideBalances)} · ${monthlyOverview.salarySavedPct}% saved`
+                : monthlyOverview.carryForwardBalance !== 0
+                ? `Includes ${formatCurrency(monthlyOverview.carryForwardBalance, currency, hideBalances)} carry-forward`
+                : 'Carries forward into next month'
+              : metrics.periodIncome > 0
+              ? `${metrics.savingsRate}% savings rate`
+              : 'Add income to track rate'}
           </p>
         </div>
       </div>
@@ -271,63 +366,74 @@ export function DashboardView({ onNavigate, onAddTransaction }: DashboardViewPro
             </div>
           </div>
 
-          <div className="h-[260px] w-full">
-            <ResponsiveContainer width="100%" height="100%">
-              <AreaChart data={monthlySeries} margin={{ top: 6, right: 8, left: -12, bottom: 0 }}>
-                <defs>
-                  <linearGradient id="incomeGrad" x1="0" y1="0" x2="0" y2="1">
-                    <stop offset="5%" stopColor="#15803D" stopOpacity={0.18} />
-                    <stop offset="95%" stopColor="#15803D" stopOpacity={0} />
-                  </linearGradient>
-                  <linearGradient id="expenseGrad" x1="0" y1="0" x2="0" y2="1">
-                    <stop offset="5%" stopColor="#78716C" stopOpacity={0.15} />
-                    <stop offset="95%" stopColor="#78716C" stopOpacity={0} />
-                  </linearGradient>
-                </defs>
-                <CartesianGrid strokeDasharray="3 3" stroke={gridColor} vertical={false} />
-                <XAxis
-                  dataKey="label"
-                  tick={{ fill: axisColor, fontSize: 12 }}
-                  axisLine={false}
-                  tickLine={false}
-                />
-                <YAxis
-                  tick={{ fill: axisColor, fontSize: 11, fontFamily: 'JetBrains Mono' }}
-                  axisLine={false}
-                  tickLine={false}
-                  tickFormatter={(v) => formatCurrency(Number(v), currency, hideBalances, true)}
-                />
-                <Tooltip
-                  contentStyle={{
-                    backgroundColor: isDark ? '#1A1A18' : '#FFFFFF',
-                    borderColor: isDark ? '#2A2A27' : '#E7E5E0',
-                    borderRadius: '10px',
-                    fontSize: '12px',
-                    color: isDark ? '#F5F5F0' : '#1C1917',
-                  }}
-                  formatter={(value: unknown) =>
-                    formatCurrency(Number(value ?? 0), currency, hideBalances)
-                  }
-                />
-                <Area
-                  type="monotone"
-                  dataKey="income"
-                  name="Income"
-                  stroke="#15803D"
-                  strokeWidth={2}
-                  fill="url(#incomeGrad)"
-                />
-                <Area
-                  type="monotone"
-                  dataKey="expenses"
-                  name="Expenses"
-                  stroke={isDark ? '#A8A29E' : '#57534E'}
-                  strokeWidth={2}
-                  fill="url(#expenseGrad)"
-                />
-              </AreaChart>
-            </ResponsiveContainer>
-          </div>
+          {!hasCashFlowData ? (
+            <div className="h-[260px] flex flex-col items-center justify-center text-center px-4 rounded-lg bg-[#FAF9F6] dark:bg-[#141413] border border-dashed border-[#E7E5E0] dark:border-[#2A2A27]">
+              <p className="text-sm font-medium text-[#1C1917] dark:text-[#F5F5F0]">
+                No cash flow data yet
+              </p>
+              <p className="text-xs text-[#78716C] dark:text-[#A8A29E] mt-1 max-w-sm">
+                Start by adding your first expense or income to see your six-month trend in INR.
+              </p>
+            </div>
+          ) : (
+            <div className="h-[260px] w-full">
+              <ResponsiveContainer width="100%" height="100%">
+                <AreaChart data={monthlySeries} margin={{ top: 6, right: 8, left: -12, bottom: 0 }}>
+                  <defs>
+                    <linearGradient id="incomeGrad" x1="0" y1="0" x2="0" y2="1">
+                      <stop offset="5%" stopColor="#15803D" stopOpacity={0.18} />
+                      <stop offset="95%" stopColor="#15803D" stopOpacity={0} />
+                    </linearGradient>
+                    <linearGradient id="expenseGrad" x1="0" y1="0" x2="0" y2="1">
+                      <stop offset="5%" stopColor="#78716C" stopOpacity={0.15} />
+                      <stop offset="95%" stopColor="#78716C" stopOpacity={0} />
+                    </linearGradient>
+                  </defs>
+                  <CartesianGrid strokeDasharray="3 3" stroke={gridColor} vertical={false} />
+                  <XAxis
+                    dataKey="label"
+                    tick={{ fill: axisColor, fontSize: 12 }}
+                    axisLine={false}
+                    tickLine={false}
+                  />
+                  <YAxis
+                    tick={{ fill: axisColor, fontSize: 11, fontFamily: 'JetBrains Mono' }}
+                    axisLine={false}
+                    tickLine={false}
+                    tickFormatter={(v) => formatCurrency(Number(v), currency, hideBalances, true)}
+                  />
+                  <Tooltip
+                    contentStyle={{
+                      backgroundColor: isDark ? '#1A1A18' : '#FFFFFF',
+                      borderColor: isDark ? '#2A2A27' : '#E7E5E0',
+                      borderRadius: '10px',
+                      fontSize: '12px',
+                      color: isDark ? '#F5F5F0' : '#1C1917',
+                    }}
+                    formatter={(value: unknown) =>
+                      formatCurrency(Number(value ?? 0), currency, hideBalances)
+                    }
+                  />
+                  <Area
+                    type="monotone"
+                    dataKey="income"
+                    name="Income"
+                    stroke="#15803D"
+                    strokeWidth={2}
+                    fill="url(#incomeGrad)"
+                  />
+                  <Area
+                    type="monotone"
+                    dataKey="expenses"
+                    name="Expenses"
+                    stroke={isDark ? '#A8A29E' : '#57534E'}
+                    strokeWidth={2}
+                    fill="url(#expenseGrad)"
+                  />
+                </AreaChart>
+              </ResponsiveContainer>
+            </div>
+          )}
         </section>
 
         {/* Top Categories */}
@@ -366,36 +472,66 @@ export function DashboardView({ onNavigate, onAddTransaction }: DashboardViewPro
               </div>
             ) : (
               <div className="space-y-4">
-                {categoryBreakdown.map((item) => (
-                  <div key={item.categoryId} className="space-y-1.5">
-                    <div className="flex items-center justify-between text-sm">
-                      <span className="font-medium text-[#1C1917] dark:text-[#F5F5F0] truncate pr-2">
-                        {item.name}
-                      </span>
-                      <span className="font-mono text-xs tabular-nums text-[#57534E] dark:text-[#D6D3D1] shrink-0">
-                        {formatCurrency(item.amount, currency, hideBalances)} · {item.share}%
-                      </span>
-                    </div>
-                    <div className="h-1.5 w-full rounded-full bg-[#ECEAE4] dark:bg-[#2A2A27] overflow-hidden">
-                      <div
-                        className="h-full rounded-full transition-all duration-300"
-                        style={{ width: `${Math.max(4, item.share)}%`, backgroundColor: item.color }}
-                      />
-                    </div>
+                {/* Biggest Spending Category highlight */}
+                <div
+                  data-testid="dashboard-biggest-category"
+                  className="p-3 rounded-lg bg-[#FAF9F6] dark:bg-[#141413] border border-[#ECEAE4] dark:border-[#262623] flex items-center justify-between gap-3"
+                >
+                  <div className="min-w-0">
+                    <p className="text-[11px] font-medium text-[#78716C] dark:text-[#A8A29E]">
+                      Biggest Spending Category
+                    </p>
+                    <p className="text-sm font-semibold text-[#1C1917] dark:text-[#F5F5F0] truncate mt-0.5">
+                      {workspace.categories.find((c) => c.id === categoryBreakdown[0].categoryId)?.icon
+                        ? `${workspace.categories.find((c) => c.id === categoryBreakdown[0].categoryId)?.icon} `
+                        : ''}
+                      {categoryBreakdown[0].name}
+                    </p>
                   </div>
-                ))}
+                  <div className="text-right shrink-0">
+                    <p className="font-mono text-sm font-semibold tabular-nums text-[#1C1917] dark:text-[#F5F5F0]">
+                      {formatCurrency(categoryBreakdown[0].amount, currency, hideBalances)}
+                    </p>
+                    <p className="text-[11px] font-mono tabular-nums text-[#78716C] dark:text-[#A8A29E]">
+                      {categoryBreakdown[0].share}% of spend
+                    </p>
+                  </div>
+                </div>
+
+                {categoryBreakdown.map((item) => {
+                  const catIcon = workspace.categories.find((c) => c.id === item.categoryId)?.icon;
+                  return (
+                    <div key={item.categoryId} className="space-y-1.5">
+                      <div className="flex items-center justify-between text-sm">
+                        <span className="font-medium text-[#1C1917] dark:text-[#F5F5F0] truncate pr-2">
+                          {catIcon ? `${catIcon} ` : ''}
+                          {item.name}
+                        </span>
+                        <span className="font-mono text-xs tabular-nums text-[#57534E] dark:text-[#D6D3D1] shrink-0">
+                          {formatCurrency(item.amount, currency, hideBalances)} · {item.share}%
+                        </span>
+                      </div>
+                      <div className="h-1.5 w-full rounded-full bg-[#ECEAE4] dark:bg-[#2A2A27] overflow-hidden">
+                        <div
+                          className="h-full rounded-full transition-all duration-300"
+                          style={{ width: `${Math.max(4, item.share)}%`, backgroundColor: item.color }}
+                        />
+                      </div>
+                    </div>
+                  );
+                })}
               </div>
             )}
           </div>
 
           <div className="pt-4 mt-6 border-t border-[#E7E5E0] dark:border-[#2A2A27] flex items-center justify-between text-xs text-[#78716C] dark:text-[#A8A29E]">
-            <span>Active savings goals</span>
+            <span>Monthly Salary & Budget</span>
             <button
               type="button"
-              onClick={() => onNavigate('goals')}
+              onClick={() => onNavigate('monthly')}
               className="font-medium text-[#1C1917] dark:text-[#F5F5F0] hover:underline flex items-center gap-1"
             >
-              <span>{workspace.goals.length} goals tracked</span>
+              <span>Open Monthly View</span>
               <ArrowRight className="w-3.5 h-3.5" aria-hidden="true" />
             </button>
           </div>
@@ -422,16 +558,37 @@ export function DashboardView({ onNavigate, onAddTransaction }: DashboardViewPro
 
           {recentTx.length === 0 ? (
             <div className="py-12 text-center space-y-3">
-              <p className="text-sm text-[#78716C] dark:text-[#A8A29E]">
-                Your transaction ledger is empty. Add your first expense or income entry to get started.
+              <p className="text-sm font-medium text-[#1C1917] dark:text-[#F5F5F0]">
+                No transactions yet
               </p>
-              <button
-                type="button"
-                onClick={onAddTransaction}
-                className="px-4 py-2 text-xs font-medium rounded-lg bg-[#1C1917] dark:bg-[#F5F5F0] text-white dark:text-[#111110]"
-              >
-                Add First Transaction
-              </button>
+              <p className="text-xs text-[#78716C] dark:text-[#A8A29E] max-w-md mx-auto">
+                Start by adding your first expense, recording income, or setting your opening balance.
+              </p>
+              <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
+                <button
+                  type="button"
+                  onClick={onAddTransaction}
+                  className="px-4 py-2 text-xs font-medium rounded-lg bg-[#1C1917] dark:bg-[#F5F5F0] text-white dark:text-[#111110]"
+                >
+                  Add First Expense
+                </button>
+                {onAddIncome && (
+                  <button
+                    type="button"
+                    onClick={onAddIncome}
+                    className="px-4 py-2 text-xs font-medium rounded-lg border border-[#D6D3D1] dark:border-[#333330] text-[#1C1917] dark:text-[#F5F5F0] hover:bg-[#F5F5F4] dark:hover:bg-[#242420]"
+                  >
+                    Log Income
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setFundsModalOpen(true)}
+                  className="px-4 py-2 text-xs font-medium rounded-lg border border-[#D6D3D1] dark:border-[#333330] text-[#57534E] dark:text-[#A8A29E] hover:text-[#1C1917] dark:hover:text-[#F5F5F0]"
+                >
+                  Set Opening Balance
+                </button>
+              </div>
             </div>
           ) : (
             <div className="divide-y divide-[#ECEAE4] dark:divide-[#262623]">
@@ -448,7 +605,7 @@ export function DashboardView({ onNavigate, onAddTransaction }: DashboardViewPro
                         {tx.title}
                       </p>
                       <p className="text-xs text-[#78716C] dark:text-[#A8A29E] mt-0.5 truncate">
-                        {catName} · {formatIndianDate(tx.date)} · {tx.paymentMethod}
+                        {tx.loanFlow ? getLoanFlowLabel(tx.loanFlow) : catName} · {formatIndianDate(tx.date)} · {tx.paymentMethod}
                         {tx.recurrence !== 'none' ? ` · ${tx.recurrence}` : ''}
                       </p>
                     </div>
@@ -514,14 +671,61 @@ export function DashboardView({ onNavigate, onAddTransaction }: DashboardViewPro
             )}
           </section>
 
-          <section className="p-6 rounded-xl bg-white dark:bg-[#1A1A18] border border-[#E7E5E0] dark:border-[#2A2A27]">
+          {loanSummary && (
+            <section
+              data-testid="dashboard-loans-card"
+              className="p-6 rounded-xl bg-white dark:bg-[#1A1A18] border border-[#E7E5E0] dark:border-[#2A2A27] space-y-4"
+            >
+              <div className="flex items-center justify-between">
+                <h3 className="text-base font-semibold text-[#1C1917] dark:text-[#F5F5F0]">
+                  Loans & Borrowings
+                </h3>
+                <button
+                  type="button"
+                  onClick={() => onNavigate('loans')}
+                  className="text-xs font-medium text-[#57534E] dark:text-[#A8A29E] hover:text-[#1C1917] dark:hover:text-[#F5F5F0] flex items-center gap-1"
+                >
+                  <span>Manage</span>
+                  <ArrowRight className="w-3.5 h-3.5" aria-hidden="true" />
+                </button>
+              </div>
+              <div className="grid grid-cols-2 gap-3">
+                <div className="p-3 rounded-lg bg-[#FAF9F6] dark:bg-[#141413] border border-[#ECEAE4] dark:border-[#262623]">
+                  <p className="text-[11px] text-[#78716C] dark:text-[#A8A29E]">Outstanding Debt</p>
+                  <p className="mt-1 font-mono text-sm font-semibold tabular-nums text-[#B91C1C] dark:text-[#FCA5A5]">
+                    {formatCurrency(loanSummary.totalOutstandingDebt, currency, hideBalances)}
+                  </p>
+                </div>
+                <div className="p-3 rounded-lg bg-[#FAF9F6] dark:bg-[#141413] border border-[#ECEAE4] dark:border-[#262623]">
+                  <p className="text-[11px] text-[#78716C] dark:text-[#A8A29E]">Receivables</p>
+                  <p className="mt-1 font-mono text-sm font-semibold tabular-nums text-[#15803D] dark:text-[#4ADE80]">
+                    {formatCurrency(loanSummary.totalReceivablesPending, currency, hideBalances)}
+                  </p>
+                </div>
+              </div>
+              <p className="text-xs text-[#78716C] dark:text-[#A8A29E]">
+                {(workspace.loans ?? []).length === 0
+                  ? 'No loans or borrowings recorded yet.'
+                  : loanSummary.overdueCount > 0
+                  ? `${loanSummary.overdueCount} overdue · ${loanSummary.upcomingDue.length} upcoming repayments`
+                  : loanSummary.upcomingDue.length > 0
+                  ? `${loanSummary.upcomingDue.length} upcoming due date${loanSummary.upcomingDue.length > 1 ? 's' : ''} tracked`
+                  : `${loanSummary.activeDebtCount + loanSummary.activeReceivableCount} active loans · no due dates soon`}
+              </p>
+            </section>
+          )}
+
+          <section
+            data-testid="dashboard-recurring-card"
+            className="p-6 rounded-xl bg-white dark:bg-[#1A1A18] border border-[#E7E5E0] dark:border-[#2A2A27]"
+          >
             <div className="flex items-center justify-between mb-4">
               <h3 className="text-base font-semibold text-[#1C1917] dark:text-[#F5F5F0]">
-                Upcoming Bills
+                Upcoming Recurring Payments
               </h3>
               <button
                 type="button"
-                onClick={() => onNavigate('subscriptions')}
+                onClick={() => onNavigate('monthly')}
                 className="text-xs font-medium text-[#57534E] dark:text-[#A8A29E] hover:text-[#1C1917] dark:hover:text-[#F5F5F0]"
               >
                 Manage
@@ -529,35 +733,53 @@ export function DashboardView({ onNavigate, onAddTransaction }: DashboardViewPro
             </div>
             {upcomingBills.length === 0 ? (
               <p className="text-xs text-[#78716C] dark:text-[#A8A29E]">
-                No bills due in the next 30 days.
+                No recurring payments due in the next 30 days.
               </p>
             ) : (
               <div className="divide-y divide-[#ECEAE4] dark:divide-[#262623]">
-                {upcomingBills.map((sub) => (
-                  <div key={sub.id} className="py-2.5 first:pt-0 last:pb-0 flex items-center justify-between gap-3">
-                    <div className="min-w-0">
-                      <p className="text-sm font-medium text-[#1C1917] dark:text-[#F5F5F0] truncate">
-                        {sub.name}
-                      </p>
-                      <p className="text-xs text-[#78716C] dark:text-[#A8A29E]">
-                        {sub.daysUntil < 0
-                          ? `Overdue by ${Math.abs(sub.daysUntil)}d`
-                          : sub.daysUntil === 0
-                          ? 'Due today'
-                          : `Due in ${sub.daysUntil}d`}{' '}
-                        · {sub.autoPay ? 'Auto-pay' : 'Manual'}
-                      </p>
+                {upcomingBills.map((sub) => {
+                  const cat = workspace.categories.find((c) => c.id === sub.categoryId);
+                  const recordedThisMonth = Boolean(
+                    isRecurringRecordedForMonth(sub, workspace.transactions, monthKey)
+                  );
+                  return (
+                    <div key={sub.id} className="py-2.5 first:pt-0 last:pb-0 flex items-center justify-between gap-3">
+                      <div className="min-w-0">
+                        <p className="text-sm font-medium text-[#1C1917] dark:text-[#F5F5F0] truncate">
+                          {cat?.icon ? `${cat.icon} ` : ''}
+                          {sub.name}
+                        </p>
+                        <p className="text-xs text-[#78716C] dark:text-[#A8A29E]">
+                          {recordedThisMonth
+                            ? 'Recorded this month'
+                            : sub.daysUntil < 0
+                            ? `Overdue by ${Math.abs(sub.daysUntil)}d`
+                            : sub.daysUntil === 0
+                            ? 'Due today'
+                            : `Due in ${sub.daysUntil}d`}{' '}
+                          · {sub.autoPay ? 'Auto-pay' : 'Manual'}
+                        </p>
+                      </div>
+                      <span className="font-mono text-sm font-medium tabular-nums text-[#1C1917] dark:text-[#F5F5F0] shrink-0">
+                        {formatCurrency(sub.amount, currency, hideBalances)}
+                      </span>
                     </div>
-                    <span className="font-mono text-sm font-medium tabular-nums text-[#1C1917] dark:text-[#F5F5F0] shrink-0">
-                      {formatCurrency(sub.amount, currency, hideBalances)}
-                    </span>
-                  </div>
-                ))}
+                  );
+                })}
               </div>
             )}
           </section>
         </div>
       </div>
+      <FundsCorrectionModal
+        open={fundsModalOpen}
+        currentAvailableFunds={metrics.totalBalance}
+        onClose={() => setFundsModalOpen(false)}
+        onSuccess={showNotice}
+        title={isFreshAccount ? 'Set Opening Balance' : 'Adjust Available Funds'}
+        defaultReason={isFreshAccount ? 'Opening Balance' : ''}
+        submitLabel={isFreshAccount ? 'Save Opening Balance' : 'Apply Adjustment'}
+      />
     </div>
   );
 }

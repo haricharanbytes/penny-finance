@@ -2,6 +2,7 @@ import React, { useMemo, useState } from 'react';
 import { ChevronLeft, ChevronRight, Plus } from 'lucide-react';
 import { useFinance } from '../context/FinanceContext';
 import { formatCurrency, formatIndianDate, getIstReferenceDate, getTodayIstIso } from '../utils/finance';
+import { computeLoanMetrics } from '../utils/loans';
 
 interface CalendarViewProps {
   onAddTransactionForDate: (dateIso: string) => void;
@@ -58,6 +59,7 @@ export function CalendarView({ onAddTransactionForDate }: CalendarViewProps) {
         expense: number;
         txCount: number;
         billCount: number;
+        loanDueCount: number;
         journalCount: number;
       }
     >();
@@ -65,7 +67,14 @@ export function CalendarView({ onAddTransactionForDate }: CalendarViewProps) {
 
     const ensure = (iso: string) => {
       if (!map.has(iso)) {
-        map.set(iso, { income: 0, expense: 0, txCount: 0, billCount: 0, journalCount: 0 });
+        map.set(iso, {
+          income: 0,
+          expense: 0,
+          txCount: 0,
+          billCount: 0,
+          loanDueCount: 0,
+          journalCount: 0,
+        });
       }
       return map.get(iso)!;
     };
@@ -81,11 +90,19 @@ export function CalendarView({ onAddTransactionForDate }: CalendarViewProps) {
         ensure(sub.nextDueDate).billCount += 1;
       }
     }
+    for (const loan of workspace.loans ?? []) {
+      if (loan.dueDate) {
+        const m = computeLoanMetrics(loan, todayIso);
+        if (m.status !== 'settled') {
+          ensure(loan.dueDate).loanDueCount += 1;
+        }
+      }
+    }
     for (const jr of workspace.journal) {
       ensure(jr.date).journalCount += 1;
     }
     return map;
-  }, [workspace]);
+  }, [workspace, todayIso]);
 
   if (!workspace) return null;
   const { currency, hideBalances } = workspace.settings;
@@ -94,6 +111,10 @@ export function CalendarView({ onAddTransactionForDate }: CalendarViewProps) {
   const selectedBills = workspace.subscriptions.filter(
     (s) => s.status === 'active' && s.nextDueDate === selectedDate
   );
+  const selectedLoansDue = (workspace.loans ?? [])
+    .filter((l) => l.dueDate === selectedDate)
+    .map((l) => ({ loan: l, metrics: computeLoanMetrics(l, todayIso) }))
+    .filter((item) => item.metrics.status !== 'settled');
   const selectedJournal = workspace.journal.filter((j) => j.date === selectedDate);
 
   const prevMonth = () => {
@@ -234,6 +255,11 @@ export function CalendarView({ onAddTransactionForDate }: CalendarViewProps) {
                           {summary.billCount} bill due
                         </p>
                       )}
+                      {summary.loanDueCount > 0 && (
+                        <p className="text-[10px] font-medium text-[#B91C1C] dark:text-[#FCA5A5] truncate">
+                          {summary.loanDueCount} loan due
+                        </p>
+                      )}
                     </div>
                   )}
                 </button>
@@ -264,9 +290,10 @@ export function CalendarView({ onAddTransactionForDate }: CalendarViewProps) {
 
             {selectedTx.length === 0 &&
             selectedBills.length === 0 &&
+            selectedLoansDue.length === 0 &&
             selectedJournal.length === 0 ? (
               <p className="text-sm text-[#78716C] dark:text-[#A8A29E] py-8 text-center">
-                No transactions, due bills, or journal notes on this date.
+                No transactions, due bills, loan repayments, or journal notes on this date.
               </p>
             ) : (
               <div className="space-y-5">
@@ -315,6 +342,37 @@ export function CalendarView({ onAddTransactionForDate }: CalendarViewProps) {
                           </p>
                           <span className="font-mono text-xs font-medium tabular-nums text-[#B45309] dark:text-[#FBBF24]">
                             {formatCurrency(bill.amount, currency, hideBalances)}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
+                {selectedLoansDue.length > 0 && (
+                  <div className="space-y-2.5">
+                    <h4 className="text-xs font-semibold text-[#B91C1C] dark:text-[#FCA5A5]">
+                      Loan Repayments Due ({selectedLoansDue.length})
+                    </h4>
+                    <div className="divide-y divide-[#ECEAE4] dark:divide-[#262623]">
+                      {selectedLoansDue.map(({ loan, metrics }) => (
+                        <div key={loan.id} className="py-2 flex items-center justify-between gap-2">
+                          <div className="min-w-0">
+                            <p className="text-sm font-medium text-[#1C1917] dark:text-[#F5F5F0] truncate">
+                              {loan.counterparty}
+                            </p>
+                            <p className="text-xs text-[#78716C] dark:text-[#A8A29E]">
+                              {loan.direction === 'borrowed' ? 'Repay debt' : 'Collect receivable'} · {loan.category}
+                            </p>
+                          </div>
+                          <span
+                            className={`font-mono text-xs font-medium tabular-nums shrink-0 ${
+                              loan.direction === 'borrowed'
+                                ? 'text-[#B91C1C] dark:text-[#FCA5A5]'
+                                : 'text-[#15803D] dark:text-[#4ADE80]'
+                            }`}
+                          >
+                            {formatCurrency(metrics.outstandingBalance, currency, hideBalances)}
                           </span>
                         </div>
                       ))}

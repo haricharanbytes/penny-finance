@@ -13,7 +13,8 @@ import {
   transactionsToCsv,
   validateTransactionInput,
 } from './finance';
-import { DEFAULT_CATEGORIES, createSeedWorkspace } from '../data/seedData';
+import { DEFAULT_CATEGORIES, createEmptyWorkspace } from '../data/seedData';
+import { computeLoanDashboardSummary } from './loans';
 import type { Budget, Transaction } from '../types/finance';
 
 test('formatCurrency uses INR and Indian numbering system (lakhs & crores)', () => {
@@ -46,14 +47,14 @@ test('autoCategorizeTransaction identifies Indian merchant keywords accurately',
   assert.equal(swiggy?.type, 'expense');
 
   const jio = autoCategorizeTransaction('JioFiber Broadband Recharge', DEFAULT_CATEGORIES);
-  assert.equal(jio?.categoryId, 'cat-utilities');
+  assert.equal(jio?.categoryId, 'cat-mobile');
 
   const salary = autoCategorizeTransaction('Monthly Salary Credited', DEFAULT_CATEGORIES);
   assert.equal(salary?.categoryId, 'cat-salary');
   assert.equal(salary?.type, 'income');
 
   const netflix = autoCategorizeTransaction('Netflix Premium Plan', DEFAULT_CATEGORIES);
-  assert.equal(netflix?.categoryId, 'cat-subscriptions');
+  assert.equal(netflix?.categoryId, 'cat-movies');
 });
 
 test('validateTransactionInput rejects empty or invalid values', () => {
@@ -112,7 +113,7 @@ test('computeDashboardMetrics supports Indian Financial Year (April-March) filte
       title: 'House Rent',
       amount: 32000,
       type: 'expense',
-      categoryId: 'cat-housing',
+      categoryId: 'cat-rent',
       date: '2026-12-01',
       notes: '',
       tags: [],
@@ -133,13 +134,13 @@ test('computeDashboardMetrics supports Indian Financial Year (April-March) filte
 test('evaluateBudgets flags ok, warning, and exceeded thresholds', () => {
   const budgets: Budget[] = [
     { id: 'b1', categoryId: 'cat-food', monthlyLimit: 15000, alertThreshold: 80 },
-    { id: 'b2', categoryId: 'cat-shopping', monthlyLimit: 8000, alertThreshold: 80 },
-    { id: 'b3', categoryId: 'cat-transport', monthlyLimit: 5000, alertThreshold: 80 },
+    { id: 'b2', categoryId: 'cat-groceries', monthlyLimit: 8000, alertThreshold: 80 },
+    { id: 'b3', categoryId: 'cat-fuel', monthlyLimit: 5000, alertThreshold: 80 },
   ];
   const txs: Transaction[] = [
     {
       id: 't1',
-      title: 'Zepto Groceries',
+      title: 'Zomato Dining',
       amount: 12500,
       type: 'expense',
       categoryId: 'cat-food',
@@ -155,7 +156,7 @@ test('evaluateBudgets flags ok, warning, and exceeded thresholds', () => {
       title: 'Myntra Apparel',
       amount: 9200,
       type: 'expense',
-      categoryId: 'cat-shopping',
+      categoryId: 'cat-groceries',
       date: '2026-12-04',
       notes: '',
       tags: [],
@@ -168,7 +169,7 @@ test('evaluateBudgets flags ok, warning, and exceeded thresholds', () => {
       title: 'Metro Card',
       amount: 1500,
       type: 'expense',
-      categoryId: 'cat-transport',
+      categoryId: 'cat-fuel',
       date: '2026-12-05',
       notes: '',
       tags: [],
@@ -213,10 +214,69 @@ test('transactionsToCsv outputs DD/MM/YYYY dates and escapes commas/quotes', () 
   assert.ok(csv.includes('UPI'));
 });
 
-test('generateFinancialInsights returns actionable INR insights from seeded workspace', () => {
+test('createEmptyWorkspace starts completely clean at ₹0 with zero records', () => {
   const ref = new Date(2026, 11, 9);
-  const seed = createSeedWorkspace('Charan', 'owner@alder.local', ref);
-  const insights = generateFinancialInsights(seed, ref);
+  const empty = createEmptyWorkspace('Personal Ledger', '');
+
+  assert.equal(empty.profile.monthlyIncomeTarget, 0);
+  assert.equal(empty.settings.currency, 'INR');
+  assert.equal(empty.transactions.length, 0);
+  assert.equal(empty.budgets.length, 0);
+  assert.equal(empty.subscriptions.length, 0);
+  assert.equal(empty.goals.length, 0);
+  assert.equal(empty.journal.length, 0);
+  assert.equal(empty.loans.length, 0);
+
+  const metrics = computeDashboardMetrics(empty.transactions, 'monthly', ref);
+  assert.equal(metrics.totalBalance, 0);
+  assert.equal(metrics.periodIncome, 0);
+  assert.equal(metrics.periodExpenses, 0);
+  assert.equal(metrics.periodSavings, 0);
+  assert.equal(metrics.savingsRate, 0);
+
+  const loanSummary = computeLoanDashboardSummary(empty.loans, '2026-12-09');
+  assert.equal(loanSummary.totalBorrowed, 0);
+  assert.equal(loanSummary.totalOutstandingDebt, 0);
+  assert.equal(loanSummary.totalLent, 0);
+  assert.equal(loanSummary.totalReceivablesPending, 0);
+
+  assert.equal(generateFinancialInsights(empty, ref).length, 0);
+});
+
+test('generateFinancialInsights returns actionable INR insights from user-entered records', () => {
+  const ref = new Date(2026, 11, 9);
+  const ws = createEmptyWorkspace('Personal Ledger', '');
+  ws.transactions = [
+    {
+      id: 'tx-1',
+      title: 'Monthly Salary',
+      amount: 100000,
+      type: 'income',
+      categoryId: 'cat-salary',
+      date: '2026-12-01',
+      notes: '',
+      tags: ['salary'],
+      recurrence: 'monthly',
+      paymentMethod: 'Bank Transfer',
+      createdAt: '2026-12-01T09:00:00Z',
+    },
+    {
+      id: 'tx-2',
+      title: 'Groceries & Dining',
+      amount: 18000,
+      type: 'expense',
+      categoryId: 'cat-food',
+      date: '2026-12-05',
+      notes: '',
+      tags: [],
+      recurrence: 'none',
+      paymentMethod: 'UPI',
+      createdAt: '2026-12-05T10:00:00Z',
+    },
+  ];
+  ws.budgets = [{ id: 'b-1', categoryId: 'cat-food', monthlyLimit: 15000, alertThreshold: 80 }];
+
+  const insights = generateFinancialInsights(ws, ref);
   assert.ok(insights.length >= 2);
   assert.ok(insights.some((i) => i.detail.includes('₹') || i.title.includes('₹')));
 });

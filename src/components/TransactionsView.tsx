@@ -4,10 +4,12 @@ import type { Transaction, TransactionType } from '../types/finance';
 import { INDIAN_PAYMENT_METHODS } from '../types/finance';
 import { useFinance } from '../context/FinanceContext';
 import { formatCurrency, formatIndianDate } from '../utils/finance';
+import { getLoanFlowLabel } from '../utils/loans';
 
 interface TransactionsViewProps {
   onAddTransaction: (defaultType?: TransactionType) => void;
   onEditTransaction: (tx: Transaction) => void;
+  onManageLoans?: () => void;
 }
 
 type SortKey = 'date-desc' | 'date-asc' | 'amount-desc' | 'amount-asc' | 'title-asc';
@@ -15,6 +17,7 @@ type SortKey = 'date-desc' | 'date-asc' | 'amount-desc' | 'amount-asc' | 'title-
 export function TransactionsView({
   onAddTransaction,
   onEditTransaction,
+  onManageLoans,
 }: TransactionsViewProps) {
   const { workspace, deleteTransaction } = useFinance();
   const [typeTab, setTypeTab] = useState<'all' | 'expense' | 'income'>('all');
@@ -74,11 +77,15 @@ export function TransactionsView({
   const { currency, hideBalances } = workspace.settings;
 
   const filteredIncome = filtered
-    .filter((t) => t.type === 'income')
+    .filter((t) => !t.loanFlow && t.type === 'income')
     .reduce((sum, t) => sum + t.amount, 0);
   const filteredExpenses = filtered
-    .filter((t) => t.type === 'expense')
+    .filter((t) => !t.loanFlow && t.type === 'expense')
     .reduce((sum, t) => sum + t.amount, 0);
+  const filteredWalletNetFlow = filtered.reduce(
+    (sum, t) => sum + (t.type === 'income' ? t.amount : -t.amount),
+    0
+  );
 
   return (
     <div className="space-y-6">
@@ -114,21 +121,21 @@ export function TransactionsView({
       {/* Filtered Summary Strip */}
       <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
         <div className="px-5 py-4 rounded-xl bg-white dark:bg-[#1A1A18] border border-[#E7E5E0] dark:border-[#2A2A27]">
-          <p className="text-xs text-[#78716C] dark:text-[#A8A29E]">Filtered Income</p>
+          <p className="text-xs text-[#78716C] dark:text-[#A8A29E]">Operating Income</p>
           <p className="mt-1 font-mono text-lg font-semibold tabular-nums text-[#15803D] dark:text-[#4ADE80]">
             {formatCurrency(filteredIncome, currency, hideBalances)}
           </p>
         </div>
         <div className="px-5 py-4 rounded-xl bg-white dark:bg-[#1A1A18] border border-[#E7E5E0] dark:border-[#2A2A27]">
-          <p className="text-xs text-[#78716C] dark:text-[#A8A29E]">Filtered Expenses</p>
+          <p className="text-xs text-[#78716C] dark:text-[#A8A29E]">Operating Expenses</p>
           <p className="mt-1 font-mono text-lg font-semibold tabular-nums text-[#1C1917] dark:text-[#F5F5F0]">
             {formatCurrency(filteredExpenses, currency, hideBalances)}
           </p>
         </div>
         <div className="px-5 py-4 rounded-xl bg-white dark:bg-[#1A1A18] border border-[#E7E5E0] dark:border-[#2A2A27]">
-          <p className="text-xs text-[#78716C] dark:text-[#A8A29E]">Net Flow ({filtered.length} entries)</p>
+          <p className="text-xs text-[#78716C] dark:text-[#A8A29E]">Net Wallet Flow ({filtered.length} entries)</p>
           <p className="mt-1 font-mono text-lg font-semibold tabular-nums text-[#1C1917] dark:text-[#F5F5F0]">
-            {formatCurrency(filteredIncome - filteredExpenses, currency, hideBalances)}
+            {formatCurrency(filteredWalletNetFlow, currency, hideBalances)}
           </p>
         </div>
       </div>
@@ -241,24 +248,51 @@ export function TransactionsView({
       {/* Ledger Table */}
       <div className="rounded-xl bg-white dark:bg-[#1A1A18] border border-[#E7E5E0] dark:border-[#2A2A27] overflow-hidden">
         {filtered.length === 0 ? (
-          <div className="p-12 text-center space-y-3">
-            <p className="text-sm text-[#78716C] dark:text-[#A8A29E]">
-              No transactions match your current filters.
-            </p>
-            <button
-              type="button"
-              onClick={() => {
-                setSearch('');
-                setCategoryFilter('all');
-                setPaymentFilter('all');
-                setTagFilter('all');
-                setTypeTab('all');
-              }}
-              className="px-3.5 py-2 text-xs font-medium rounded-lg border border-[#D6D3D1] dark:border-[#333330] text-[#1C1917] dark:text-[#F5F5F0]"
-            >
-              Reset Filters
-            </button>
-          </div>
+          workspace.transactions.length === 0 ? (
+            <div className="p-12 text-center space-y-3">
+              <p className="text-sm font-medium text-[#1C1917] dark:text-[#F5F5F0]">
+                No transactions yet
+              </p>
+              <p className="text-xs text-[#78716C] dark:text-[#A8A29E]">
+                Start by adding your first expense or income entry.
+              </p>
+              <div className="flex items-center justify-center gap-2 pt-1">
+                <button
+                  type="button"
+                  onClick={() => onAddTransaction('expense')}
+                  className="px-3.5 py-2 text-xs font-medium rounded-lg bg-[#1C1917] dark:bg-[#F5F5F0] text-white dark:text-[#111110]"
+                >
+                  Log First Expense
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onAddTransaction('income')}
+                  className="px-3.5 py-2 text-xs font-medium rounded-lg border border-[#D6D3D1] dark:border-[#333330] text-[#1C1917] dark:text-[#F5F5F0]"
+                >
+                  Log Income
+                </button>
+              </div>
+            </div>
+          ) : (
+            <div className="p-12 text-center space-y-3">
+              <p className="text-sm text-[#78716C] dark:text-[#A8A29E]">
+                No transactions match your current filters.
+              </p>
+              <button
+                type="button"
+                onClick={() => {
+                  setSearch('');
+                  setCategoryFilter('all');
+                  setPaymentFilter('all');
+                  setTagFilter('all');
+                  setTypeTab('all');
+                }}
+                className="px-3.5 py-2 text-xs font-medium rounded-lg border border-[#D6D3D1] dark:border-[#333330] text-[#1C1917] dark:text-[#F5F5F0]"
+              >
+                Reset Filters
+              </button>
+            </div>
+          )
         ) : (
           <div className="overflow-x-auto">
             <table className="w-full text-left border-collapse">
@@ -285,9 +319,10 @@ export function TransactionsView({
                       </td>
                       <td className="py-3 px-4 min-w-[200px]">
                         <p className="font-medium text-[#1C1917] dark:text-[#F5F5F0]">{tx.title}</p>
-                        {(tx.tags.length > 0 || tx.recurrence !== 'none' || tx.notes) && (
+                        {(tx.loanFlow || tx.tags.length > 0 || tx.recurrence !== 'none' || tx.notes) && (
                           <p className="text-xs text-[#78716C] dark:text-[#A8A29E] mt-0.5 truncate max-w-md">
                             {[
+                              tx.loanFlow ? getLoanFlowLabel(tx.loanFlow) : '',
                               tx.recurrence !== 'none' ? `Recurring ${tx.recurrence}` : '',
                               tx.tags.length > 0 ? tx.tags.map((t) => `#${t}`).join(' ') : '',
                               tx.notes,
@@ -314,24 +349,34 @@ export function TransactionsView({
                         {formatCurrency(tx.amount, currency, hideBalances)}
                       </td>
                       <td className="py-3 px-4 text-right whitespace-nowrap">
-                        <div className="inline-flex items-center gap-1">
+                        {tx.loanId ? (
                           <button
                             type="button"
-                            onClick={() => onEditTransaction(tx)}
-                            aria-label={`Edit '${tx.title}'`}
-                            className="p-2 rounded-lg text-[#78716C] hover:text-[#1C1917] dark:hover:text-[#F5F5F0] hover:bg-[#ECEAE4] dark:hover:bg-[#2A2A27] transition-colors"
+                            onClick={() => onManageLoans?.()}
+                            className="text-xs font-medium text-[#57534E] dark:text-[#A8A29E] hover:text-[#1C1917] dark:hover:text-[#F5F5F0] underline underline-offset-4"
                           >
-                            <Pencil className="w-3.5 h-3.5" />
+                            Manage in Loans
                           </button>
-                          <button
-                            type="button"
-                            onClick={() => deleteTransaction(tx.id)}
-                            aria-label={`Delete '${tx.title}'`}
-                            className="p-2 rounded-lg text-[#78716C] hover:text-[#B91C1C] dark:hover:text-[#FCA5A5] hover:bg-[#FEF2F2] dark:hover:bg-[#2B1717] transition-colors"
-                          >
-                            <Trash2 className="w-3.5 h-3.5" />
-                          </button>
-                        </div>
+                        ) : (
+                          <div className="inline-flex items-center gap-1">
+                            <button
+                              type="button"
+                              onClick={() => onEditTransaction(tx)}
+                              aria-label={`Edit '${tx.title}'`}
+                              className="p-2 rounded-lg text-[#78716C] hover:text-[#1C1917] dark:hover:text-[#F5F5F0] hover:bg-[#ECEAE4] dark:hover:bg-[#2A2A27] transition-colors"
+                            >
+                              <Pencil className="w-3.5 h-3.5" />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => deleteTransaction(tx.id)}
+                              aria-label={`Delete '${tx.title}'`}
+                              className="p-2 rounded-lg text-[#78716C] hover:text-[#B91C1C] dark:hover:text-[#FCA5A5] hover:bg-[#FEF2F2] dark:hover:bg-[#2B1717] transition-colors"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+                        )}
                       </td>
                     </tr>
                   );

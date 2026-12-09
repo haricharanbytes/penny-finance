@@ -1,7 +1,7 @@
 import fs from 'fs';
 import path from 'path';
 import type { WorkspaceData } from '../src/types/finance.ts';
-import { createSeedWorkspace } from '../src/data/seedData.ts';
+import { createEmptyWorkspace } from '../src/data/seedData.ts';
 import { validateWorkspaceImport } from '../src/utils/finance.ts';
 
 export interface StoredOwnerCredential {
@@ -37,7 +37,7 @@ function createInitialDb(): DatabaseState {
   return {
     owner: null,
     sessions: [],
-    workspace: createSeedWorkspace('Personal Ledger', ''),
+    workspace: createEmptyWorkspace('Personal Ledger', ''),
   };
 }
 
@@ -91,3 +91,17 @@ export function pruneExpiredSessions(state: DatabaseState): void {
     writeDb(state);
   }
 }
+
+/**
+ * Executes a multi-step financial mutation atomically against a deep copy of the
+ * database. If any validation or consistency check throws, the live state and
+ * on-disk ledger remain completely unchanged.
+ */
+export function runDbTransaction<T>(mutator: (draft: DatabaseState) => T): T {
+  const current = readDb();
+  const draft = structuredClone(current);
+  const result = mutator(draft);
+  writeDb(draft);
+  return result;
+}
+

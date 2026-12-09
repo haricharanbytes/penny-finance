@@ -173,46 +173,57 @@ export function AnalyticsView() {
           </div>
         </div>
 
-        <div className="h-[290px] w-full">
-          <ResponsiveContainer width="100%" height="100%">
-            <BarChart data={monthlySeries} margin={{ top: 8, right: 8, left: -12, bottom: 0 }}>
-              <CartesianGrid strokeDasharray="3 3" stroke={gridColor} vertical={false} />
-              <XAxis
-                dataKey="label"
-                tick={{ fill: axisColor, fontSize: 12 }}
-                axisLine={false}
-                tickLine={false}
-              />
-              <YAxis
-                tick={{ fill: axisColor, fontSize: 11, fontFamily: 'JetBrains Mono' }}
-                axisLine={false}
-                tickLine={false}
-                tickFormatter={(v) => formatCurrency(Number(v), currency, hideBalances, true)}
-              />
-              <Tooltip
-                cursor={{ fill: isDark ? 'rgba(255,255,255,0.04)' : 'rgba(0,0,0,0.03)' }}
-                contentStyle={{
-                  backgroundColor: isDark ? '#1A1A18' : '#FFFFFF',
-                  borderColor: isDark ? '#2A2A27' : '#E7E5E0',
-                  borderRadius: '10px',
-                  fontSize: '12px',
-                  color: isDark ? '#F5F5F0' : '#1C1917',
-                }}
-                formatter={(value: unknown) =>
-                  formatCurrency(Number(value ?? 0), currency, hideBalances)
-                }
-              />
-              <Bar dataKey="income" name="Income" fill="#15803D" radius={[4, 4, 0, 0]} maxBarSize={28} />
-              <Bar
-                dataKey="expenses"
-                name="Expenses"
-                fill={isDark ? '#A8A29E' : '#44403C'}
-                radius={[4, 4, 0, 0]}
-                maxBarSize={28}
-              />
-            </BarChart>
-          </ResponsiveContainer>
-        </div>
+        {totalIncome === 0 && totalExpenses === 0 ? (
+          <div className="h-[290px] flex flex-col items-center justify-center text-center px-4 rounded-lg bg-[#FAF9F6] dark:bg-[#141413] border border-dashed border-[#E7E5E0] dark:border-[#2A2A27]">
+            <p className="text-sm font-medium text-[#1C1917] dark:text-[#F5F5F0]">
+              No transactions yet
+            </p>
+            <p className="text-xs text-[#78716C] dark:text-[#A8A29E] mt-1 max-w-sm">
+              Start by adding your first expense or income to compare monthly cash flow.
+            </p>
+          </div>
+        ) : (
+          <div className="h-[290px] w-full">
+            <ResponsiveContainer width="100%" height="100%">
+              <BarChart data={monthlySeries} margin={{ top: 8, right: 8, left: -12, bottom: 0 }}>
+                <CartesianGrid strokeDasharray="3 3" stroke={gridColor} vertical={false} />
+                <XAxis
+                  dataKey="label"
+                  tick={{ fill: axisColor, fontSize: 12 }}
+                  axisLine={false}
+                  tickLine={false}
+                />
+                <YAxis
+                  tick={{ fill: axisColor, fontSize: 11, fontFamily: 'JetBrains Mono' }}
+                  axisLine={false}
+                  tickLine={false}
+                  tickFormatter={(v) => formatCurrency(Number(v), currency, hideBalances, true)}
+                />
+                <Tooltip
+                  cursor={{ fill: isDark ? 'rgba(255,255,255,0.04)' : 'rgba(0,0,0,0.03)' }}
+                  contentStyle={{
+                    backgroundColor: isDark ? '#1A1A18' : '#FFFFFF',
+                    borderColor: isDark ? '#2A2A27' : '#E7E5E0',
+                    borderRadius: '10px',
+                    fontSize: '12px',
+                    color: isDark ? '#F5F5F0' : '#1C1917',
+                  }}
+                  formatter={(value: unknown) =>
+                    formatCurrency(Number(value ?? 0), currency, hideBalances)
+                  }
+                />
+                <Bar dataKey="income" name="Income" fill="#15803D" radius={[4, 4, 0, 0]} maxBarSize={28} />
+                <Bar
+                  dataKey="expenses"
+                  name="Expenses"
+                  fill={isDark ? '#A8A29E' : '#44403C'}
+                  radius={[4, 4, 0, 0]}
+                  maxBarSize={28}
+                />
+              </BarChart>
+            </ResponsiveContainer>
+          </div>
+        )}
       </section>
 
       {/* Spending Distribution Donut + Income Sources */}
@@ -329,30 +340,36 @@ export function AnalyticsView() {
             <h4 className="text-sm font-semibold text-[#1C1917] dark:text-[#F5F5F0] mb-3">
               Spending Recommendations
             </h4>
-            <div className="space-y-3">
-              {insights.map((ins) => (
-                <div key={ins.id} className="flex items-start gap-2.5 text-xs">
-                  {ins.severity === 'positive' ? (
-                    <CheckCircle2 className="w-4 h-4 text-[#15803D] dark:text-[#4ADE80] shrink-0 mt-0.5" aria-hidden="true" />
-                  ) : ins.severity === 'alert' || ins.severity === 'warning' ? (
-                    <AlertTriangle
-                      className={`w-4 h-4 shrink-0 mt-0.5 ${
-                        ins.severity === 'alert'
-                          ? 'text-[#B91C1C] dark:text-[#FCA5A5]'
-                          : 'text-[#B45309] dark:text-[#FBBF24]'
-                      }`}
-                      aria-hidden="true"
-                    />
-                  ) : (
-                    <Info className="w-4 h-4 text-[#78716C] shrink-0 mt-0.5" aria-hidden="true" />
-                  )}
-                  <div>
-                    <p className="font-medium text-[#1C1917] dark:text-[#F5F5F0]">{ins.title}</p>
-                    <p className="text-[#78716C] dark:text-[#A8A29E] mt-0.5">{ins.detail}</p>
+            {insights.length === 0 ? (
+              <p className="text-xs text-[#78716C] dark:text-[#A8A29E]">
+                Add transactions and budgets to generate personalized INR spending recommendations.
+              </p>
+            ) : (
+              <div className="space-y-3">
+                {insights.map((ins) => (
+                  <div key={ins.id} className="flex items-start gap-2.5 text-xs">
+                    {ins.severity === 'positive' ? (
+                      <CheckCircle2 className="w-4 h-4 text-[#15803D] dark:text-[#4ADE80] shrink-0 mt-0.5" aria-hidden="true" />
+                    ) : ins.severity === 'alert' || ins.severity === 'warning' ? (
+                      <AlertTriangle
+                        className={`w-4 h-4 shrink-0 mt-0.5 ${
+                          ins.severity === 'alert'
+                            ? 'text-[#B91C1C] dark:text-[#FCA5A5]'
+                            : 'text-[#B45309] dark:text-[#FBBF24]'
+                        }`}
+                        aria-hidden="true"
+                      />
+                    ) : (
+                      <Info className="w-4 h-4 text-[#78716C] shrink-0 mt-0.5" aria-hidden="true" />
+                    )}
+                    <div>
+                      <p className="font-medium text-[#1C1917] dark:text-[#F5F5F0]">{ins.title}</p>
+                      <p className="text-[#78716C] dark:text-[#A8A29E] mt-0.5">{ins.detail}</p>
+                    </div>
                   </div>
-                </div>
-              ))}
-            </div>
+                ))}
+              </div>
+            )}
           </div>
         </section>
       </div>

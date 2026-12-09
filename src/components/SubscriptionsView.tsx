@@ -16,7 +16,7 @@ export function SubscriptionsView() {
   const [editing, setEditing] = useState<Subscription | null>(null);
   const [name, setName] = useState('');
   const [amount, setAmount] = useState('');
-  const [categoryId, setCategoryId] = useState('cat-subscriptions');
+  const [categoryId, setCategoryId] = useState('cat-mobile');
   const [frequency, setFrequency] = useState<Exclude<RecurrenceFrequency, 'none'>>('monthly');
   const [nextDueDate, setNextDueDate] = useState(() => getTodayIstIso());
   const [reminderDays, setReminderDays] = useState('3');
@@ -27,7 +27,10 @@ export function SubscriptionsView() {
   const todayIso = useMemo(() => getTodayIstIso(), []);
 
   const expenseCategories = useMemo(
-    () => (workspace?.categories ?? []).filter((c) => c.type === 'expense'),
+    () =>
+      (workspace?.categories ?? []).filter(
+        (c) => c.type === 'expense' && c.id !== 'cat-loan-out'
+      ),
     [workspace]
   );
 
@@ -52,7 +55,7 @@ export function SubscriptionsView() {
     setEditing(null);
     setName('');
     setAmount('');
-    setCategoryId('cat-subscriptions');
+    setCategoryId(expenseCategories[0]?.id ?? 'cat-mobile');
     setFrequency('monthly');
     setNextDueDate(todayIso);
     setReminderDays('3');

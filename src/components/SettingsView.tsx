@@ -1,5 +1,5 @@
 import React, { useRef, useState } from 'react';
-import { CheckCircle2, Download, Plus, Trash2, Upload, Shield, LogOut } from 'lucide-react';
+import { Check, CheckCircle2, Download, Pencil, Plus, Trash2, Upload, Shield, LogOut, X } from 'lucide-react';
 import type { TransactionType } from '../types/finance';
 import { useFinance } from '../context/FinanceContext';
 import { getTodayIstIso, validateWorkspaceImport } from '../utils/finance';
@@ -13,9 +13,9 @@ export function SettingsView() {
     updateProfile,
     updateSettings,
     addCategory,
+    updateCategory,
     deleteCategory,
     importWorkspace,
-    resetToSampleData,
     clearAllWorkspaceData,
     changePassword,
     signOut,
@@ -26,7 +26,7 @@ export function SettingsView() {
   const [name, setName] = useState(workspace?.profile.name ?? '');
   const [email, setEmail] = useState(workspace?.profile.email ?? '');
   const [incomeTarget, setIncomeTarget] = useState(
-    String(workspace?.profile.monthlyIncomeTarget ?? 150000)
+    String(workspace?.profile.monthlyIncomeTarget ?? 0)
   );
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -35,6 +35,8 @@ export function SettingsView() {
   const [catName, setCatName] = useState('');
   const [catType, setCatType] = useState<TransactionType>('expense');
   const [catColor, setCatColor] = useState(SWATCH_COLORS[0]);
+  const [editingCatId, setEditingCatId] = useState<string | null>(null);
+  const [editingCatName, setEditingCatName] = useState('');
 
   // Password change
   const [currentPw, setCurrentPw] = useState('');
@@ -376,24 +378,80 @@ export function SettingsView() {
         {customCategories.length > 0 && (
           <div className="pt-3 border-t border-[#ECEAE4] dark:border-[#262623] divide-y divide-[#ECEAE4] dark:divide-[#262623]">
             {customCategories.map((cat) => (
-              <div key={cat.id} className="py-2.5 flex items-center justify-between text-sm">
-                <span className="flex items-center gap-2.5">
-                  <span
-                    className="w-2.5 h-2.5 rounded-xs"
-                    style={{ backgroundColor: cat.color }}
-                    aria-hidden="true"
-                  />
-                  <span className="font-medium text-[#1C1917] dark:text-[#F5F5F0]">{cat.name}</span>
-                  <span className="text-xs text-[#78716C] dark:text-[#A8A29E]">· {cat.type}</span>
-                </span>
-                <button
-                  type="button"
-                  onClick={() => deleteCategory(cat.id)}
-                  aria-label={`Delete custom category '${cat.name}'`}
-                  className="p-1.5 rounded-lg text-[#78716C] hover:text-[#B91C1C] dark:hover:text-[#FCA5A5]"
-                >
-                  <Trash2 className="w-3.5 h-3.5" />
-                </button>
+              <div key={cat.id} className="py-2.5 flex items-center justify-between gap-2 text-sm">
+                {editingCatId === cat.id ? (
+                  <div className="flex items-center gap-2 flex-1">
+                    <input
+                      type="text"
+                      value={editingCatName}
+                      onChange={(e) => setEditingCatName(e.target.value)}
+                      className="flex-1 px-2.5 py-1 text-sm rounded-lg bg-[#FAF9F6] dark:bg-[#141413] border border-[#D6D3D1] dark:border-[#333330] text-[#1C1917] dark:text-[#F5F5F0]"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const trimmed = editingCatName.trim();
+                        if (trimmed.length < 2) {
+                          setErrorMsg('Category name must be at least 2 characters.');
+                          return;
+                        }
+                        updateCategory(cat.id, { name: trimmed });
+                        setEditingCatId(null);
+                        showNotice(`Renamed category to "${trimmed}".`);
+                      }}
+                      aria-label="Save category name"
+                      className="p-1.5 rounded-lg text-[#15803D] dark:text-[#4ADE80] hover:bg-[#F0FDF4] dark:hover:bg-[#13261A]"
+                    >
+                      <Check className="w-3.5 h-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setEditingCatId(null)}
+                      aria-label="Cancel rename"
+                      className="p-1.5 rounded-lg text-[#78716C] hover:text-[#1C1917] dark:hover:text-[#F5F5F0]"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                ) : (
+                  <>
+                    <span className="flex items-center gap-2.5 min-w-0">
+                      <span
+                        className="w-2.5 h-2.5 rounded-xs shrink-0"
+                        style={{ backgroundColor: cat.color }}
+                        aria-hidden="true"
+                      />
+                      <span className="font-medium text-[#1C1917] dark:text-[#F5F5F0] truncate">
+                        {cat.icon ? `${cat.icon} ` : ''}
+                        {cat.name}
+                      </span>
+                      <span className="text-xs text-[#78716C] dark:text-[#A8A29E] shrink-0">
+                        · {cat.type}
+                      </span>
+                    </span>
+                    <div className="flex items-center gap-1 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setEditingCatId(cat.id);
+                          setEditingCatName(cat.name);
+                        }}
+                        aria-label={`Edit custom category '${cat.name}'`}
+                        className="p-1.5 rounded-lg text-[#78716C] hover:text-[#1C1917] dark:hover:text-[#F5F5F0]"
+                      >
+                        <Pencil className="w-3.5 h-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => deleteCategory(cat.id)}
+                        aria-label={`Delete custom category '${cat.name}'`}
+                        className="p-1.5 rounded-lg text-[#78716C] hover:text-[#B91C1C] dark:hover:text-[#FCA5A5]"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  </>
+                )}
               </div>
             ))}
           </div>
@@ -515,17 +573,6 @@ export function SettingsView() {
             className="hidden"
           />
 
-          <button
-            type="button"
-            onClick={async () => {
-              await resetToSampleData();
-              showNotice('Restored Indian sample dataset.');
-            }}
-            className="px-3.5 py-2 text-xs font-medium rounded-lg border border-[#D6D3D1] dark:border-[#333330] text-[#57534E] dark:text-[#A8A29E] hover:text-[#1C1917] dark:hover:text-[#F5F5F0]"
-          >
-            Load Sample Data
-          </button>
-
           {!confirmClear ? (
             <button
               type="button"
@@ -540,8 +587,9 @@ export function SettingsView() {
                 type="button"
                 onClick={async () => {
                   await clearAllWorkspaceData();
+                  setIncomeTarget('0');
                   setConfirmClear(false);
-                  showNotice('All financial records cleared from your private database.');
+                  showNotice('All financial records reset to ₹0 in your private database.');
                 }}
                 className="px-3.5 py-2 text-xs font-medium rounded-lg bg-[#B91C1C] text-white"
               >

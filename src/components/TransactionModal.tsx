@@ -249,11 +249,13 @@ export function TransactionModal({
                 }}
                 className="w-full px-3.5 py-2.5 text-sm rounded-lg bg-white dark:bg-[#141413] border border-[#D6D3D1] dark:border-[#333330] text-[#1C1917] dark:text-[#F5F5F0] focus:outline-none focus:ring-2 focus:ring-[#1C1917] dark:focus:ring-[#F5F5F0]"
               >
-                {filteredCategories.map((cat) => (
-                  <option key={cat.id} value={cat.id}>
-                    {cat.name}
-                  </option>
-                ))}
+                {filteredCategories
+                  .filter((c) => c.id !== 'cat-loan-in' && c.id !== 'cat-loan-out')
+                  .map((cat) => (
+                    <option key={cat.id} value={cat.id}>
+                      {cat.icon ? `${cat.icon} ${cat.name}` : cat.name}
+                    </option>
+                  ))}
               </select>
               {errors.categoryId && <p className="mt-1 text-xs text-[#B91C1C] dark:text-[#FCA5A5]">{errors.categoryId}</p>}
             </div>

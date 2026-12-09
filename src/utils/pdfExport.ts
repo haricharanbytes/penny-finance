@@ -22,10 +22,10 @@ export function downloadFinancialPdfReport(params: PdfReportParams): void {
   const doc = new jsPDF({ orientation: 'portrait', unit: 'pt', format: 'a4' });
 
   const income = transactions
-    .filter((t) => t.type === 'income')
+    .filter((t) => !t.loanFlow && t.type === 'income')
     .reduce((sum, t) => sum + t.amount, 0);
   const expenses = transactions
-    .filter((t) => t.type === 'expense')
+    .filter((t) => !t.loanFlow && t.type === 'expense')
     .reduce((sum, t) => sum + t.amount, 0);
   const netSavings = income - expenses;
   const savingsRate = income > 0 ? Math.round((netSavings / income) * 100) : 0;
