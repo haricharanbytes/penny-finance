@@ -799,6 +799,16 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
     }
   }, [workspace?.settings.theme]);
 
+  const parseJsonSafe = async <T,>(res: Response): Promise<T | null> => {
+    try {
+      const text = await res.text();
+      if (!text) return null;
+      return JSON.parse(text) as T;
+    } catch {
+      return null;
+    }
+  };
+
   const setupOwner = useCallback(
     async (params: { username: string; password: string; displayName: string }) => {
       try {
@@ -806,14 +816,17 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
           method: 'POST',
           body: JSON.stringify(params),
         });
-        const data = (await res.json()) as {
+        const data = await parseJsonSafe<{
           authenticated?: boolean;
           username?: string;
           token?: string;
           error?: string;
-        };
-        if (!res.ok || !data.authenticated) {
-          return { ok: false, error: data.error ?? 'Setup failed.' };
+        }>(res);
+        if (!res.ok || !data?.authenticated) {
+          return {
+            ok: false,
+            error: data?.error ?? `Setup failed (HTTP ${res.status}). Please refresh and try again.`,
+          };
         }
         tokenRef.current = data.token ?? null;
         ownerUsernameRef.current = data.username;
@@ -827,7 +840,7 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
         await fetchWorkspace(true, true);
         return { ok: true };
       } catch {
-        return { ok: false, error: 'Unable to complete setup.' };
+        return { ok: false, error: 'Unable to complete setup. Check your connection and try again.' };
       }
     },
     [apiFetch, fetchWorkspace]
@@ -840,14 +853,21 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
           method: 'POST',
           body: JSON.stringify({ username, password }),
         });
-        const data = (await res.json()) as {
+        const data = await parseJsonSafe<{
           authenticated?: boolean;
           username?: string;
           token?: string;
           error?: string;
-        };
-        if (!res.ok || !data.authenticated) {
-          return { ok: false, error: data.error ?? 'Invalid username or password.' };
+        }>(res);
+        if (!res.ok || !data?.authenticated) {
+          return {
+            ok: false,
+            error:
+              data?.error ??
+              (res.status >= 500
+                ? 'Authentication server encountered an error. Please try again.'
+                : 'Invalid username or password.'),
+          };
         }
         tokenRef.current = data.token ?? null;
         ownerUsernameRef.current = data.username;

@@ -1,4 +1,5 @@
 import fs from 'fs';
+import os from 'os';
 import path from 'path';
 import type { WorkspaceData } from '../src/types/finance.ts';
 import { createEmptyWorkspace } from '../src/data/seedData.ts';
@@ -38,12 +39,36 @@ type WorkspaceUpdateListener = (event: WorkspaceUpdateEvent) => void;
 const MAX_MUTATION_HISTORY = 250;
 const updateListeners = new Set<WorkspaceUpdateListener>();
 
+let resolvedFallbackDir: string | null = null;
+
+function isDirWritable(dir: string): boolean {
+  try {
+    if (!fs.existsSync(dir)) {
+      fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    }
+    fs.accessSync(dir, fs.constants.W_OK | fs.constants.R_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function resolveDataDir(): string {
   const configured = (process.env.ALDER_DATA_DIR ?? '').trim();
   if (configured) {
     return path.resolve(configured);
   }
-  return path.resolve(process.cwd(), 'data');
+  const preferred = path.resolve(process.cwd(), 'data');
+  if (isDirWritable(preferred)) {
+    return preferred;
+  }
+  if (!resolvedFallbackDir) {
+    resolvedFallbackDir = path.resolve(os.tmpdir(), 'alder-data');
+    if (!fs.existsSync(resolvedFallbackDir)) {
+      fs.mkdirSync(resolvedFallbackDir, { recursive: true, mode: 0o700 });
+    }
+  }
+  return resolvedFallbackDir;
 }
 
 function getStoragePaths(): { dataDir: string; dbFile: string } {

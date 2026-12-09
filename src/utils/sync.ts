@@ -18,13 +18,13 @@ import {
   getIstReferenceDate,
   getMonthKey,
   getTodayIstIso,
-} from './finance';
-import { computeLoanDashboardSummary, roundInr } from './loans';
+} from './finance.ts';
+import { computeLoanDashboardSummary, roundInr } from './loans.ts';
 import {
   computeMonthlyOverview,
   isRecurringRecordedForMonth,
   type MonthlyOverviewMetrics,
-} from './monthly';
+} from './monthly.ts';
 
 /**
  * Identifies cash transfers allocated to a Savings Goal.

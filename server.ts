@@ -2,7 +2,6 @@ import 'dotenv/config';
 import crypto from 'crypto';
 import express from 'express';
 import path from 'path';
-import { createServer as createViteServer } from 'vite';
 import {
   checkLoginRateLimit,
   clearSessionCookie,
@@ -604,9 +603,18 @@ async function startServer() {
     }
   });
 
+  // Ensure any unhandled /api/* error returns structured JSON rather than HTML
+  app.use('/api', (err: unknown, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
+    const message = err instanceof Error ? err.message : 'Unexpected server error.';
+    if (!res.headersSent) {
+      res.status(500).json({ error: message });
+    }
+  });
+
   // ── Frontend Asset Serving (Vite Dev Middleware / Prod Static) ──────────
 
   if (process.env.NODE_ENV !== 'production') {
+    const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: { middlewareMode: true },
       appType: 'spa',

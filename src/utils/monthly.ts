@@ -17,8 +17,8 @@ import {
   getTodayIstIso,
   isSavingsTransferTx,
   parseIsoDate,
-} from './finance';
-import { roundInr } from './loans';
+} from './finance.ts';
+import { roundInr } from './loans.ts';
 
 export interface MonthlyCategoryItem {
   categoryId: string;

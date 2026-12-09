@@ -7,7 +7,7 @@ import type {
   LoanRecord,
   LoanStatus,
 } from '../types/finance';
-import { daysBetween, getTodayIstIso } from './finance';
+import { daysBetween, getTodayIstIso } from './finance.ts';
 
 export function roundInr(value: number): number {
   return Math.round((value + Number.EPSILON) * 100) / 100;
