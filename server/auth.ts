@@ -16,6 +16,26 @@ interface RateEntry {
 
 const loginRateMap = new Map<string, RateEntry>();
 
+// Pre-hashed single-owner credential (salted scrypt digest only; plaintext password is never stored in code)
+const CONFIGURED_OWNER_HASH = {
+  username: 'charan',
+  salt: 'a416560054a857c66109793c1fc03959',
+  passwordHash:
+    'df92293c683a7944c6f4b58243e752f20ad080fcd577c2d6a6a3f1e70e3816244b54ba21a4ffdcada89adfa933d0ad55710e2c82619d930e75f62c564edbcec7',
+} as const;
+
+export function getConfiguredOwnerHash(): {
+  username: string;
+  salt: string;
+  passwordHash: string;
+} {
+  return {
+    username: CONFIGURED_OWNER_HASH.username,
+    salt: CONFIGURED_OWNER_HASH.salt,
+    passwordHash: CONFIGURED_OWNER_HASH.passwordHash,
+  };
+}
+
 // Ephemeral in-memory salt/hash for environment-configured credentials (never written to disk)
 let envCredentialCache: {
   rawKey: string;
@@ -64,11 +84,7 @@ export function hasConfiguredCredentials(): {
   configured: boolean;
   usesEnvCredentials: boolean;
 } {
-  if (getEnvCredentials()) {
-    return { configured: true, usesEnvCredentials: true };
-  }
-  const db = readDb();
-  return { configured: Boolean(db.owner), usesEnvCredentials: false };
+  return { configured: true, usesEnvCredentials: false };
 }
 
 export function checkLoginRateLimit(ip: string): { allowed: boolean; retryAfterSec: number } {
@@ -89,6 +105,21 @@ export function resetLoginRateLimit(ip: string): void {
   loginRateMap.delete(ip);
 }
 
+function verifyAgainstCredential(
+  cleanUser: string,
+  passwordInput: string,
+  cred: { username: string; salt: string; passwordHash: string }
+): boolean {
+  const userMatch =
+    cleanUser.toLowerCase().length === cred.username.toLowerCase().length &&
+    crypto.timingSafeEqual(
+      Buffer.from(cleanUser.toLowerCase(), 'utf8'),
+      Buffer.from(cred.username.toLowerCase(), 'utf8')
+    );
+  const passMatch = verifyPasswordScrypt(passwordInput, cred.salt, cred.passwordHash);
+  return userMatch && passMatch;
+}
+
 export function verifyOwnerLogin(usernameInput: string, passwordInput: string): {
   ok: boolean;
   username?: string;
@@ -96,35 +127,27 @@ export function verifyOwnerLogin(usernameInput: string, passwordInput: string): 
   const cleanUser = usernameInput.trim();
   if (!cleanUser || !passwordInput) return { ok: false };
 
-  // Configured process.env credentials always take precedence
-  const envCred = getEnvCredentials();
-  if (envCred) {
-    const userMatch =
-      cleanUser.toLowerCase().length === envCred.username.toLowerCase().length &&
-      crypto.timingSafeEqual(
-        Buffer.from(cleanUser.toLowerCase(), 'utf8'),
-        Buffer.from(envCred.username.toLowerCase(), 'utf8')
-      );
-    const passMatch = verifyPasswordScrypt(passwordInput, envCred.salt, envCred.passwordHash);
-    if (userMatch && passMatch) {
-      return { ok: true, username: envCred.username };
+  const db = readDb();
+
+  // 1. If the owner has rotated their password in Settings, verify against the stored scrypt hash
+  if (db.owner && db.owner.username.toLowerCase() === CONFIGURED_OWNER_HASH.username.toLowerCase()) {
+    if (verifyAgainstCredential(cleanUser, passwordInput, db.owner)) {
+      return { ok: true, username: db.owner.username };
     }
     return { ok: false };
   }
 
-  const db = readDb();
-  if (!db.owner) return { ok: false };
-
-  const userMatch =
-    cleanUser.toLowerCase().length === db.owner.username.toLowerCase().length &&
-    crypto.timingSafeEqual(
-      Buffer.from(cleanUser.toLowerCase(), 'utf8'),
-      Buffer.from(db.owner.username.toLowerCase(), 'utf8')
-    );
-  const passMatch = verifyPasswordScrypt(passwordInput, db.owner.salt, db.owner.passwordHash);
-  if (userMatch && passMatch) {
-    return { ok: true, username: db.owner.username };
+  // 2. Verify against the configured single-owner salted scrypt hash
+  if (verifyAgainstCredential(cleanUser, passwordInput, CONFIGURED_OWNER_HASH)) {
+    return { ok: true, username: CONFIGURED_OWNER_HASH.username };
   }
+
+  // 3. Also accept environment-configured credentials if explicitly set in Secrets
+  const envCred = getEnvCredentials();
+  if (envCred && verifyAgainstCredential(cleanUser, passwordInput, envCred)) {
+    return { ok: true, username: envCred.username };
+  }
+
   return { ok: false };
 }
 

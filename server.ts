@@ -8,7 +8,7 @@ import {
   createSession,
   extractSessionToken,
   getAuthenticatedSession,
-  getEnvCredentials,
+  getConfiguredOwnerHash,
   hasConfiguredCredentials,
   hashPasswordScrypt,
   requireAuth,
@@ -174,13 +174,6 @@ async function startServer() {
   });
 
   app.post('/api/auth/password', requireCsrfHeader, requireAuth, (req, res) => {
-    if (getEnvCredentials()) {
-      res.status(400).json({
-        error: 'Credentials are managed via server environment secrets (OWNER_PASSWORD).',
-      });
-      return;
-    }
-
     const currentPassword =
       typeof req.body?.currentPassword === 'string' ? req.body.currentPassword : '';
     const newPassword = typeof req.body?.newPassword === 'string' ? req.body.newPassword : '';
@@ -191,23 +184,25 @@ async function startServer() {
     }
 
     const db = readDb();
-    if (!db.owner) {
-      res.status(400).json({ error: 'Owner credential record not found.' });
-      return;
-    }
+    const activeOwner =
+      db.owner && db.owner.username.toLowerCase() === getConfiguredOwnerHash().username.toLowerCase()
+        ? db.owner
+        : getConfiguredOwnerHash();
 
-    if (!verifyPasswordScrypt(currentPassword, db.owner.salt, db.owner.passwordHash)) {
+    if (!verifyPasswordScrypt(currentPassword, activeOwner.salt, activeOwner.passwordHash)) {
       res.status(401).json({ error: 'Current password is incorrect.' });
       return;
     }
 
+    const nowIso = new Date().toISOString();
     const newSalt = crypto.randomBytes(16).toString('hex');
     const newHash = hashPasswordScrypt(newPassword, newSalt);
     db.owner = {
-      ...db.owner,
+      username: activeOwner.username,
       salt: newSalt,
       passwordHash: newHash,
-      updatedAt: new Date().toISOString(),
+      createdAt: db.owner?.createdAt ?? nowIso,
+      updatedAt: nowIso,
     };
     writeDb(db);
 

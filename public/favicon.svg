@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" role="img" aria-label="Alder">
+  <defs>
+    <linearGradient id="alder-bg" x1="0" y1="0" x2="64" y2="64" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#26221F" />
+      <stop offset="100%" stop-color="#141210" />
+    </linearGradient>
+    <linearGradient id="alder-accent" x1="20" y1="42" x2="44" y2="42" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#16A34A" />
+      <stop offset="100%" stop-color="#22C55E" />
+    </linearGradient>
+  </defs>
+  <!-- Warm obsidian squircle tile with subtle border for both light & dark browser tabs -->
+  <rect x="2" y="2" width="60" height="60" rx="15" fill="url(#alder-bg)" stroke="#38332E" stroke-width="1.75" />
+  <!-- Emerald ledger balance crossbar (nested cleanly behind the A legs) -->
+  <rect x="21" y="38.5" width="22" height="5.75" rx="2.875" fill="url(#alder-accent)" />
+  <!-- Crisp geometric alabaster A monogram -->
+  <path
+    d="M32 13.5 L49.5 49.5 H41.2 L32 29.4 L22.8 49.5 H14.5 Z"
+    fill="#F8F8F6"
+    stroke="#F8F8F6"
+    stroke-width="1"
+    stroke-linejoin="round"
+  />
+</svg>
