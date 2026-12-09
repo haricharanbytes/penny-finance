@@ -2,7 +2,6 @@ import type {
   Budget,
   BudgetEvaluation,
   Category,
-  CurrencyCode,
   DashboardMetrics,
   FinancialInsight,
   RecurrenceFrequency,
@@ -13,39 +12,93 @@ import type {
   WorkspaceData,
 } from '../types/finance';
 
-export const CURRENCY_META: Record<CurrencyCode, { symbol: string; locale: string; label: string }> = {
-  USD: { symbol: '$', locale: 'en-US', label: 'US Dollar ($)' },
-  EUR: { symbol: '€', locale: 'de-DE', label: 'Euro (€)' },
-  GBP: { symbol: '£', locale: 'en-GB', label: 'British Pound (£)' },
-  INR: { symbol: '₹', locale: 'en-IN', label: 'Indian Rupee (₹)' },
-  JPY: { symbol: '¥', locale: 'ja-JP', label: 'Japanese Yen (¥)' },
-  CAD: { symbol: 'CA$', locale: 'en-CA', label: 'Canadian Dollar (CA$)' },
-  AUD: { symbol: 'A$', locale: 'en-AU', label: 'Australian Dollar (A$)' },
-};
+export const IST_TIMEZONE = 'Asia/Kolkata';
+
+/**
+ * Deterministic Indian numbering formatter (1,00,000 instead of 100,000).
+ * Works identically across all JS engines regardless of ICU locale availability.
+ */
+export function formatIndianNumber(value: number, fractionDigits = 2): string {
+  const safe = Number.isFinite(value) ? value : 0;
+  const isNeg = safe < 0;
+  const abs = Math.abs(safe);
+  const fixed = abs.toFixed(fractionDigits);
+  const [intPart, decPart] = fixed.split('.');
+
+  let grouped = intPart;
+  if (intPart.length > 3) {
+    const lastThree = intPart.slice(-3);
+    const rest = intPart.slice(0, -3);
+    const restGrouped = rest.replace(/\B(?=(\d{2})+(?!\d))/g, ',');
+    grouped = `${restGrouped},${lastThree}`;
+  }
+
+  const formatted = fractionDigits > 0 ? `${grouped}.${decPart}` : grouped;
+  return isNeg ? `-${formatted}` : formatted;
+}
 
 export function formatCurrency(
   amount: number,
-  currency: CurrencyCode = 'USD',
+  _currency: string = 'INR',
   hideBalances = false,
   compact = false
 ): string {
   if (hideBalances) {
-    return `${CURRENCY_META[currency]?.symbol ?? '$'}••••`;
+    return '₹••••';
   }
-  const meta = CURRENCY_META[currency] ?? CURRENCY_META.USD;
-  const maxFraction = currency === 'JPY' ? 0 : compact ? 1 : 2;
-  const minFraction = currency === 'JPY' || compact ? 0 : 2;
-  try {
-    return new Intl.NumberFormat(meta.locale, {
-      style: 'currency',
-      currency,
-      notation: compact && Math.abs(amount) >= 1000 ? 'compact' : 'standard',
-      minimumFractionDigits: minFraction,
-      maximumFractionDigits: maxFraction,
-    }).format(amount);
-  } catch {
-    return `${meta.symbol}${amount.toFixed(2)}`;
+  const safe = Number.isFinite(amount) ? amount : 0;
+  const sign = safe < 0 ? '-' : '';
+  const abs = Math.abs(safe);
+
+  if (compact) {
+    const formatCompactUnit = (val: number, unit: string) => {
+      const rounded = Math.round((val + Number.EPSILON) * 10) / 10;
+      const text = Number.isInteger(rounded) ? String(rounded) : rounded.toFixed(1);
+      return `${sign}₹${text}${unit}`;
+    };
+    if (abs >= 1_00_00_000) {
+      return formatCompactUnit(abs / 1_00_00_000, 'Cr');
+    }
+    if (abs >= 1_00_000) {
+      return formatCompactUnit(abs / 1_00_000, 'L');
+    }
+    if (abs >= 1_000) {
+      return formatCompactUnit(abs / 1_000, 'K');
+    }
+    return `${sign}₹${Math.round(abs)}`;
   }
+
+  return `${sign}₹${formatIndianNumber(abs, 2)}`;
+}
+
+/**
+ * Formats INR safely for PDF documents using ASCII 'Rs.' prefix with Indian grouping.
+ */
+export function formatCurrencyAscii(amount: number): string {
+  const safe = Number.isFinite(amount) ? amount : 0;
+  const sign = safe < 0 ? '-' : '';
+  return `${sign}Rs. ${formatIndianNumber(Math.abs(safe), 2)}`;
+}
+
+/**
+ * Returns today's date as YYYY-MM-DD in Asia/Kolkata (IST) timezone.
+ */
+export function getTodayIstIso(now: Date = new Date()): string {
+  const parts = new Intl.DateTimeFormat('en-GB', {
+    timeZone: IST_TIMEZONE,
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).formatToParts(now);
+
+  const year = parts.find((p) => p.type === 'year')?.value ?? String(now.getFullYear());
+  const month = parts.find((p) => p.type === 'month')?.value ?? String(now.getMonth() + 1).padStart(2, '0');
+  const day = parts.find((p) => p.type === 'day')?.value ?? String(now.getDate()).padStart(2, '0');
+  return `${year}-${month}-${day}`;
+}
+
+export function getIstReferenceDate(now: Date = new Date()): Date {
+  return parseIsoDate(getTodayIstIso(now));
 }
 
 export function toIsoDate(date: Date): string {
@@ -60,13 +113,61 @@ export function parseIsoDate(dateStr: string): Date {
   return new Date(y, (m || 1) - 1, d || 1);
 }
 
+/**
+ * Formats YYYY-MM-DD into Indian DD/MM/YYYY format.
+ */
+export function formatIndianDate(dateStr: string): string {
+  if (!dateStr || !/^\d{4}-\d{2}-\d{2}$/.test(dateStr)) return dateStr;
+  const [y, m, d] = dateStr.split('-');
+  return `${d}/${m}/${y}`;
+}
+
 export function formatShortDate(dateStr: string): string {
-  const d = parseIsoDate(dateStr);
-  return d.toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' });
+  return formatIndianDate(dateStr);
+}
+
+export function formatMonthYearIst(monthKey: string): string {
+  const [y, m] = monthKey.split('-').map(Number);
+  const d = new Date(y || 2026, (m || 1) - 1, 1);
+  return d.toLocaleDateString('en-IN', { month: 'long', year: 'numeric' });
 }
 
 export function getMonthKey(dateStr: string): string {
   return dateStr.slice(0, 7); // YYYY-MM
+}
+
+export interface IndianFinancialYear {
+  startYear: number;
+  endYear: number;
+  label: string; // e.g., FY 2026–27
+  startIso: string; // YYYY-04-01
+  endIso: string; // (YYYY+1)-03-31
+}
+
+export function getIndianFinancialYear(dateOrIso: Date | string): IndianFinancialYear {
+  const d = typeof dateOrIso === 'string' ? parseIsoDate(dateOrIso) : dateOrIso;
+  const year = d.getFullYear();
+  const month = d.getMonth() + 1; // 1..12
+  const startYear = month >= 4 ? year : year - 1;
+  const endYear = startYear + 1;
+  return {
+    startYear,
+    endYear,
+    label: `FY ${startYear}–${String(endYear).slice(-2)}`,
+    startIso: `${startYear}-04-01`,
+    endIso: `${endYear}-03-31`,
+  };
+}
+
+export function getFinancialYearFromStartYear(startYear: number): IndianFinancialYear {
+  const endYear = startYear + 1;
+  return {
+    startYear,
+    endYear,
+    label: `FY ${startYear}–${String(endYear).slice(-2)}`,
+    startIso: `${startYear}-04-01`,
+    endIso: `${endYear}-03-31`,
+  };
 }
 
 export function daysBetween(fromIso: string, toIso: string): number {
@@ -113,66 +214,86 @@ const AUTO_CATEGORY_RULES: KeywordRule[] = [
   {
     categoryId: 'cat-salary',
     type: 'income',
-    keywords: ['salary', 'payroll', 'paycheck', 'direct deposit', 'bonus', 'stipend'],
+    keywords: ['salary', 'payroll', 'paycheck', 'stipend', 'bonus', 'neft salary', 'credited'],
   },
   {
     categoryId: 'cat-freelance',
     type: 'income',
-    keywords: ['freelance', 'client', 'invoice', 'consulting', 'stripe payout', 'upwork', 'contract', 'retainer'],
+    keywords: ['freelance', 'client', 'invoice', 'consulting', 'retainer', 'contract', 'upwork', 'razorpay'],
   },
   {
     categoryId: 'cat-investments',
     type: 'income',
-    keywords: ['dividend', 'interest', 'yield', 'vanguard', 'fidelity', 'capital gain', 'etf'],
+    keywords: ['dividend', 'interest', 'fd maturity', 'zerodha', 'groww', 'kuvera', 'mutual fund', 'ppf', 'nifty'],
   },
   {
     categoryId: 'cat-housing',
     type: 'expense',
-    keywords: ['rent', 'mortgage', 'hoa', 'apartment', 'lease', 'property tax', 'home insurance'],
+    keywords: ['rent', 'maintenance', 'society', 'nobroker', 'pg', 'hostel', 'house rent', 'flat', 'brokerage'],
+  },
+  {
+    categoryId: 'cat-emi',
+    type: 'expense',
+    keywords: ['emi', 'loan', 'home loan', 'car loan', 'bajaj finserv', 'nach', 'ecs'],
   },
   {
     categoryId: 'cat-food',
     type: 'expense',
     keywords: [
-      'whole foods', 'trader joe', 'grocery', 'groceries', 'market', 'starbucks', 'coffee', 'cafe',
-      'restaurant', 'dinner', 'lunch', 'breakfast', 'chipotle', 'sweetgreen', 'uber eats', 'doordash',
-      'bakery', 'sushi', 'pizza', 'bistro', 'kitchen', 'bar',
+      'swiggy', 'zomato', 'zepto', 'blinkit', 'bigbasket', 'instamart', 'dmart', 'reliance fresh',
+      'grocery', 'groceries', 'supermarket', 'kirana', 'chai', 'coffee', 'third wave', 'blue tokai',
+      'starbucks', 'restaurant', 'dinner', 'lunch', 'breakfast', 'biryani', 'cafe', 'bakery', 'darshini',
+      'whole foods', 'trader joe',
     ],
   },
   {
     categoryId: 'cat-transport',
     type: 'expense',
-    keywords: ['uber', 'lyft', 'metro', 'subway', 'transit', 'gas', 'shell', 'chevron', 'parking', 'toll', 'train', 'amtrak', 'fuel'],
+    keywords: [
+      'uber', 'ola', 'rapido', 'namma yatri', 'metro', 'bmrc', 'dmrc', 'irctc', 'petrol', 'diesel',
+      'fuel', 'hpcl', 'iocl', 'bpcl', 'fastag', 'toll', 'parking', 'auto', 'cab',
+    ],
   },
   {
     categoryId: 'cat-utilities',
     type: 'expense',
-    keywords: ['electric', 'water', 'internet', 'comcast', 'verizon', 'at&t', 't-mobile', 'pg&e', 'utility', 'gas bill', 'fiber', 'phone bill'],
+    keywords: [
+      'jiofiber', 'jio', 'airtel', 'act fibernet', 'vi', 'bsnl', 'bescom', 'tata power', 'adani electricity',
+      'mahavitaran', 'indane', 'hp gas', 'bharat gas', 'water bill', 'electricity', 'broadband', 'recharge',
+      'dth', 'internet', 'mobile bill', 'gas bill',
+    ],
   },
   {
     categoryId: 'cat-subscriptions',
     type: 'expense',
-    keywords: ['netflix', 'spotify', 'icloud', 'apple one', 'youtube', 'notion', 'figma', 'github', 'openai', 'hulu', 'disney', 'nyt', 'subscription', 'adobe', 'aws'],
+    keywords: [
+      'netflix', 'spotify', 'hotstar', 'jiohotstar', 'prime', 'youtube', 'icloud', 'apple one',
+      'notion', 'figma', 'github', 'sony liv', 'zee5', 'subscription', 'times prime', 'adobe',
+    ],
   },
   {
     categoryId: 'cat-health',
     type: 'expense',
-    keywords: ['pharmacy', 'cvs', 'walgreens', 'doctor', 'dentist', 'gym', 'equinox', 'pilates', 'yoga', 'clinic', 'therapy', 'hospital', 'health', 'fitness'],
+    keywords: [
+      'apollo', '1mg', 'pharmeasy', 'netmeds', 'cult', 'cult.fit', 'gym', 'doctor', 'hospital',
+      'clinic', 'dentist', 'pharmacy', 'diagnostic', 'thyrocare', 'lal pathlabs', 'health', 'yoga',
+    ],
   },
   {
     categoryId: 'cat-shopping',
     type: 'expense',
-    keywords: ['amazon', 'target', 'uniqlo', 'apple store', 'ikea', 'best buy', 'clothing', 'shoes', 'muji', 'sephora', 'books', 'bookstore'],
+    keywords: [
+      'amazon', 'flipkart', 'myntra', 'nykaa', 'ajio', 'meesho', 'croma', 'reliance digital',
+      'decathlon', 'ikea', 'zara', 'uniqlo', 'westside', 'tata cliq', 'clothing', 'electronics',
+    ],
   },
   {
     categoryId: 'cat-travel',
     type: 'expense',
-    keywords: ['airline', 'delta', 'united', 'airbnb', 'hotel', 'flight', 'marriott', 'hilton', 'expedia', 'luggage'],
-  },
-  {
-    categoryId: 'cat-entertainment',
-    type: 'expense',
-    keywords: ['cinema', 'movie', 'concert', 'museum', 'ticketmaster', 'theater', 'bowling', 'gallery', 'vinyl'],
+    keywords: [
+      'indigo', 'air india', 'vistara', 'akasa', 'makemytrip', 'goibibo', 'cleartrip', 'airbnb',
+      'oyo', 'hotel', 'flight', 'resort', 'redbus', 'train',
+    ],
   },
 ];
 
@@ -198,7 +319,6 @@ export function autoCategorizeTransaction(
     }
   }
 
-  // Fallback: match against custom or built-in category names directly
   for (const cat of categories) {
     if (cat.name.length >= 3 && matchesKeyword(normalized, cat.name)) {
       return { categoryId: cat.id, type: cat.type, matchedKeyword: cat.name };
@@ -229,7 +349,7 @@ export function validateTransactionInput(input: {
   const numericAmount = typeof input.amount === 'number' ? input.amount : Number(input.amount);
   if (!Number.isFinite(numericAmount) || numericAmount <= 0) {
     errors.amount = 'Enter a valid amount greater than 0.';
-  } else if (numericAmount > 100_000_000) {
+  } else if (numericAmount > 1_000_000_000) {
     errors.amount = 'Amount exceeds supported limit.';
   }
 
@@ -246,7 +366,7 @@ export function validateTransactionInput(input: {
 
 export function getTimeframeBounds(
   timeframe: TimeframeFilter,
-  referenceDate: Date = new Date()
+  referenceDate: Date = getIstReferenceDate()
 ): { start: string; end: string; prevStart: string; prevEnd: string } {
   const ref = new Date(referenceDate.getFullYear(), referenceDate.getMonth(), referenceDate.getDate());
 
@@ -286,16 +406,14 @@ export function getTimeframeBounds(
     };
   }
 
-  // yearly
-  const start = new Date(ref.getFullYear(), 0, 1);
-  const end = new Date(ref.getFullYear(), 11, 31);
-  const prevStart = new Date(ref.getFullYear() - 1, 0, 1);
-  const prevEnd = new Date(ref.getFullYear() - 1, 11, 31);
+  // Indian Financial Year (April 1 – March 31)
+  const fy = getIndianFinancialYear(ref);
+  const prevFy = getFinancialYearFromStartYear(fy.startYear - 1);
   return {
-    start: toIsoDate(start),
-    end: toIsoDate(end),
-    prevStart: toIsoDate(prevStart),
-    prevEnd: toIsoDate(prevEnd),
+    start: fy.startIso,
+    end: fy.endIso,
+    prevStart: prevFy.startIso,
+    prevEnd: prevFy.endIso,
   };
 }
 
@@ -310,7 +428,7 @@ export function filterTransactionsByRange(
 export function filterTransactionsByTimeframe(
   transactions: Transaction[],
   timeframe: TimeframeFilter,
-  referenceDate: Date = new Date()
+  referenceDate: Date = getIstReferenceDate()
 ): Transaction[] {
   const { start, end } = getTimeframeBounds(timeframe, referenceDate);
   return filterTransactionsByRange(transactions, start, end);
@@ -324,7 +442,7 @@ function calcDeltaPct(current: number, previous: number): number | null {
 export function computeDashboardMetrics(
   transactions: Transaction[],
   timeframe: TimeframeFilter,
-  referenceDate: Date = new Date()
+  referenceDate: Date = getIstReferenceDate()
 ): DashboardMetrics {
   const totalBalance = transactions.reduce(
     (sum, tx) => sum + (tx.type === 'income' ? tx.amount : -tx.amount),
@@ -360,6 +478,7 @@ export function computeDashboardMetrics(
     incomeDeltaPct: calcDeltaPct(periodIncome, prevIncome),
     expenseDeltaPct: calcDeltaPct(periodExpenses, prevExpenses),
     transactionCount: currentTx.length,
+    fyLabel: getIndianFinancialYear(referenceDate).label,
   };
 }
 
@@ -405,13 +524,41 @@ export function evaluateBudgets(
 export function computeMonthlySeries(
   transactions: Transaction[],
   monthsCount = 6,
-  referenceDate: Date = new Date()
+  referenceDate: Date = getIstReferenceDate()
 ): { monthKey: string; label: string; income: number; expenses: number; savings: number }[] {
   const series: { monthKey: string; label: string; income: number; expenses: number; savings: number }[] = [];
   for (let i = monthsCount - 1; i >= 0; i--) {
     const d = new Date(referenceDate.getFullYear(), referenceDate.getMonth() - i, 1);
     const key = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
-    const label = d.toLocaleDateString('en-US', { month: 'short' });
+    const label = d.toLocaleDateString('en-IN', { month: 'short' });
+    const monthTx = transactions.filter((tx) => getMonthKey(tx.date) === key);
+    const income = monthTx
+      .filter((tx) => tx.type === 'income')
+      .reduce((sum, tx) => sum + tx.amount, 0);
+    const expenses = monthTx
+      .filter((tx) => tx.type === 'expense')
+      .reduce((sum, tx) => sum + tx.amount, 0);
+    series.push({
+      monthKey: key,
+      label,
+      income: Math.round(income * 100) / 100,
+      expenses: Math.round(expenses * 100) / 100,
+      savings: Math.round((income - expenses) * 100) / 100,
+    });
+  }
+  return series;
+}
+
+export function computeFinancialYearSeries(
+  transactions: Transaction[],
+  fyStartYear: number
+): { monthKey: string; label: string; income: number; expenses: number; savings: number }[] {
+  const series: { monthKey: string; label: string; income: number; expenses: number; savings: number }[] = [];
+  // April (month index 3) through March next year
+  for (let offset = 0; offset < 12; offset++) {
+    const d = new Date(fyStartYear, 3 + offset, 1);
+    const key = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
+    const label = d.toLocaleDateString('en-IN', { month: 'short' });
     const monthTx = transactions.filter((tx) => getMonthKey(tx.date) === key);
     const income = monthTx
       .filter((tx) => tx.type === 'income')
@@ -479,7 +626,7 @@ export function computeMonthlySubscriptionCost(subscriptions: Subscription[]): n
 
 export function generateFinancialInsights(
   workspace: WorkspaceData,
-  referenceDate: Date = new Date()
+  referenceDate: Date = getIstReferenceDate()
 ): FinancialInsight[] {
   const insights: FinancialInsight[] = [];
   const monthKey = toIsoDate(referenceDate).slice(0, 7);
@@ -491,7 +638,6 @@ export function generateFinancialInsights(
     monthKey
   );
 
-  // 1. Budget overruns or warnings
   const exceeded = budgetEvals.filter((b) => b.status === 'exceeded');
   const warnings = budgetEvals.filter((b) => b.status === 'warning');
   if (exceeded.length > 0) {
@@ -501,7 +647,7 @@ export function generateFinancialInsights(
       severity: 'alert',
       label: 'Budget Exceeded',
       title: `${top.categoryName} is at ${top.percentUsed}% of its monthly limit`,
-      detail: `You are ${formatCurrency(Math.abs(top.remaining), workspace.settings.currency)} over your planned cap. Consider pausing non-essential purchases here for the rest of the month.`,
+      detail: `You are ${formatCurrency(Math.abs(top.remaining), 'INR')} over your planned cap. Consider pausing non-essential purchases here for the rest of the month.`,
       metric: `${top.percentUsed}%`,
     });
   } else if (warnings.length > 0) {
@@ -511,12 +657,11 @@ export function generateFinancialInsights(
       severity: 'warning',
       label: 'Approaching Limit',
       title: `${top.categoryName} reached ${top.percentUsed}% of monthly budget`,
-      detail: `${formatCurrency(top.remaining, workspace.settings.currency)} remaining for the rest of the month.`,
+      detail: `${formatCurrency(top.remaining, 'INR')} remaining for the rest of the month.`,
       metric: `${top.percentUsed}%`,
     });
   }
 
-  // 2. Savings rate assessment
   if (metrics.periodIncome > 0) {
     if (metrics.savingsRate >= 25) {
       insights.push({
@@ -524,7 +669,7 @@ export function generateFinancialInsights(
         severity: 'positive',
         label: 'Strong Savings Rate',
         title: `Saving ${metrics.savingsRate}% of monthly income`,
-        detail: `You have retained ${formatCurrency(metrics.periodSavings, workspace.settings.currency)} this month, well above the 20% personal finance benchmark.`,
+        detail: `You have retained ${formatCurrency(metrics.periodSavings, 'INR')} this month, well above the 20% personal finance benchmark.`,
         metric: `${metrics.savingsRate}%`,
       });
     } else if (metrics.savingsRate >= 0) {
@@ -533,7 +678,7 @@ export function generateFinancialInsights(
         severity: 'neutral',
         label: 'Savings Opportunity',
         title: `Current savings rate is ${metrics.savingsRate}%`,
-        detail: `Trimming discretionary expenses by 10% would add roughly ${formatCurrency(metrics.periodExpenses * 0.1, workspace.settings.currency)} per month to your savings goals.`,
+        detail: `Trimming discretionary expenses by 10% would add roughly ${formatCurrency(metrics.periodExpenses * 0.1, 'INR')} per month to your savings goals.`,
         metric: `${metrics.savingsRate}%`,
       });
     } else {
@@ -542,26 +687,24 @@ export function generateFinancialInsights(
         severity: 'alert',
         label: 'Cash Flow Deficit',
         title: 'Expenses exceed income this month',
-        detail: `Monthly spending is ${formatCurrency(Math.abs(metrics.periodSavings), workspace.settings.currency)} higher than recorded income. Review top expense categories.`,
+        detail: `Monthly spending is ${formatCurrency(Math.abs(metrics.periodSavings), 'INR')} higher than recorded income. Review top expense categories.`,
       });
     }
   }
 
-  // 3. Recurring subscription footprint
   const monthlySubs = computeMonthlySubscriptionCost(workspace.subscriptions);
   if (monthlySubs > 0 && metrics.periodIncome > 0) {
     const subRatio = Math.round((monthlySubs / metrics.periodIncome) * 100);
     insights.push({
       id: 'insight-subscriptions',
-      severity: subRatio > 15 ? 'warning' : 'neutral',
-      label: 'Recurring Load',
-      title: `Active bills & subscriptions total ${formatCurrency(monthlySubs, workspace.settings.currency)}/mo`,
-      detail: `That represents ${subRatio}% of this month's income (${formatCurrency(monthlySubs * 12, workspace.settings.currency)} annualized).`,
+      severity: subRatio > 25 ? 'warning' : 'neutral',
+      label: 'Fixed Recurring Load',
+      title: `Recurring bills & EMIs total ${formatCurrency(monthlySubs, 'INR')}/mo`,
+      detail: `That represents ${subRatio}% of this month's income (${formatCurrency(monthlySubs * 12, 'INR')} annualized).`,
       metric: `${subRatio}%`,
     });
   }
 
-  // 4. Top spending category driver
   const monthTx = filterTransactionsByTimeframe(workspace.transactions, 'monthly', referenceDate);
   const topCats = computeCategoryBreakdown(monthTx, workspace.categories, 'expense');
   if (topCats.length > 0) {
@@ -571,7 +714,7 @@ export function generateFinancialInsights(
       severity: 'neutral',
       label: 'Top Expense Driver',
       title: `${leader.name} accounts for ${leader.share}% of monthly spend`,
-      detail: `${leader.count} transaction${leader.count === 1 ? '' : 's'} totaling ${formatCurrency(leader.amount, workspace.settings.currency)} this month.`,
+      detail: `${leader.count} transaction${leader.count === 1 ? '' : 's'} totaling ${formatCurrency(leader.amount, 'INR')} this month.`,
       metric: `${leader.share}%`,
     });
   }
@@ -588,11 +731,21 @@ function escapeCsvCell(value: string | number): string {
 }
 
 export function transactionsToCsv(transactions: Transaction[], categories: Category[]): string {
-  const headers = ['Date', 'Title', 'Type', 'Category', 'Amount', 'Payment Method', 'Recurrence', 'Tags', 'Notes'];
+  const headers = [
+    'Date (DD/MM/YYYY)',
+    'Description',
+    'Type',
+    'Category',
+    'Amount (INR)',
+    'Payment Method',
+    'Recurrence',
+    'Tags',
+    'Notes',
+  ];
   const rows = transactions.map((tx) => {
     const catName = categories.find((c) => c.id === tx.categoryId)?.name ?? 'Uncategorized';
     return [
-      tx.date,
+      formatIndianDate(tx.date),
       tx.title,
       tx.type,
       catName,
@@ -623,5 +776,11 @@ export function validateWorkspaceImport(raw: unknown): WorkspaceData | null {
   ) {
     return null;
   }
-  return data as WorkspaceData;
+  return {
+    ...(data as WorkspaceData),
+    settings: {
+      ...data.settings,
+      currency: 'INR',
+    },
+  };
 }

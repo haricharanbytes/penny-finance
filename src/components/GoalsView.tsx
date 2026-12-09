@@ -2,7 +2,14 @@ import React, { useMemo, useState } from 'react';
 import { ArrowUpRight, Pencil, Plus, Trash2, X } from 'lucide-react';
 import type { SavingsGoal } from '../types/finance';
 import { useFinance } from '../context/FinanceContext';
-import { daysBetween, formatCurrency, formatShortDate, toIsoDate } from '../utils/finance';
+import {
+  daysBetween,
+  formatCurrency,
+  formatIndianDate,
+  getIstReferenceDate,
+  getTodayIstIso,
+  toIsoDate,
+} from '../utils/finance';
 
 export function GoalsView() {
   const { workspace, upsertGoal, deleteGoal, contributeToGoal } = useFinance();
@@ -20,7 +27,7 @@ export function GoalsView() {
   const [contribAmount, setContribAmount] = useState('');
   const [logTransferTx, setLogTransferTx] = useState(true);
 
-  const todayIso = useMemo(() => toIsoDate(new Date()), []);
+  const todayIso = useMemo(() => getTodayIstIso(), []);
 
   if (!workspace) return null;
   const { currency, hideBalances } = workspace.settings;
@@ -34,7 +41,7 @@ export function GoalsView() {
     setName('');
     setTargetAmount('');
     setCurrentAmount('0');
-    const nextYear = new Date();
+    const nextYear = getIstReferenceDate();
     nextYear.setMonth(nextYear.getMonth() + 6);
     setDeadline(toIsoDate(nextYear));
     setCategory('Savings');
@@ -173,8 +180,8 @@ export function GoalsView() {
                 <div className="space-y-4">
                   <div className="flex items-start justify-between gap-2">
                     <div className="min-w-0">
-                      <p className="text-xs text-[#78716C] dark:text-[#A8A29E]">
-                        {goal.category} · Target {formatShortDate(goal.deadline)}
+                      <p className="text-xs text-[#78716C] dark:text-[#A8A29E] font-mono tabular-nums">
+                        {goal.category} · Target {formatIndianDate(goal.deadline)}
                       </p>
                       <h3 className="text-base font-semibold text-[#1C1917] dark:text-[#F5F5F0] mt-0.5 truncate">
                         {goal.name}
@@ -279,14 +286,14 @@ export function GoalsView() {
                   type="text"
                   value={name}
                   onChange={(e) => setName(e.target.value)}
-                  placeholder="e.g., Emergency Reserve, Japan Trip"
+                  placeholder="e.g., Emergency Fund, PPF Corpus, Ladakh Trip"
                   className="w-full px-3.5 py-2.5 text-sm rounded-lg bg-white dark:bg-[#141413] border border-[#D6D3D1] dark:border-[#333330] text-[#1C1917] dark:text-[#F5F5F0]"
                 />
               </div>
               <div className="grid grid-cols-2 gap-3">
                 <div>
                   <label htmlFor="goal-target" className="block text-sm font-medium text-[#44403C] dark:text-[#D6D3D1] mb-1">
-                    Target ({currency})
+                    Target (₹ INR)
                   </label>
                   <input
                     id="goal-target"
@@ -295,6 +302,7 @@ export function GoalsView() {
                     step="0.01"
                     value={targetAmount}
                     onChange={(e) => setTargetAmount(e.target.value)}
+                    placeholder="500000"
                     className="w-full px-3.5 py-2.5 text-sm font-mono tabular-nums rounded-lg bg-white dark:bg-[#141413] border border-[#D6D3D1] dark:border-[#333330] text-[#1C1917] dark:text-[#F5F5F0]"
                   />
                 </div>
@@ -399,7 +407,7 @@ export function GoalsView() {
             <form onSubmit={handleContribute} className="p-6 space-y-4">
               <div>
                 <label htmlFor="contrib-amount" className="block text-sm font-medium text-[#44403C] dark:text-[#D6D3D1] mb-1">
-                  Contribution Amount ({currency})
+                  Contribution Amount (₹ INR)
                 </label>
                 <input
                   id="contrib-amount"
@@ -409,7 +417,7 @@ export function GoalsView() {
                   required
                   value={contribAmount}
                   onChange={(e) => setContribAmount(e.target.value)}
-                  placeholder="250.00"
+                  placeholder="10000"
                   className="w-full px-3.5 py-2.5 text-sm font-mono tabular-nums rounded-lg bg-white dark:bg-[#141413] border border-[#D6D3D1] dark:border-[#333330] text-[#1C1917] dark:text-[#F5F5F0]"
                 />
               </div>

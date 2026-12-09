@@ -2,11 +2,11 @@ import React, { useMemo, useState } from 'react';
 import { AlertTriangle, CheckCircle2, Pencil, Plus, Trash2, X } from 'lucide-react';
 import type { Budget } from '../types/finance';
 import { useFinance } from '../context/FinanceContext';
-import { evaluateBudgets, formatCurrency, toIsoDate } from '../utils/finance';
+import { evaluateBudgets, formatCurrency, formatMonthYearIst, getTodayIstIso } from '../utils/finance';
 
 export function BudgetsView() {
   const { workspace, upsertBudget, deleteBudget } = useFinance();
-  const [selectedMonth, setSelectedMonth] = useState(() => toIsoDate(new Date()).slice(0, 7));
+  const [selectedMonth, setSelectedMonth] = useState(() => getTodayIstIso().slice(0, 7));
   const [modalOpen, setModalOpen] = useState(false);
   const [editing, setEditing] = useState<Budget | null>(null);
   const [categoryId, setCategoryId] = useState('');
@@ -89,7 +89,7 @@ export function BudgetsView() {
             Monthly Budgets
           </h2>
           <p className="text-sm text-[#78716C] dark:text-[#A8A29E] mt-1">
-            Set category spending limits and receive early alerts before exceeding your plan.
+            Set category spending caps in INR and receive alerts before exceeding your monthly plan.
           </p>
         </div>
 
@@ -121,7 +121,9 @@ export function BudgetsView() {
           </p>
         </div>
         <div className="p-5 rounded-xl bg-white dark:bg-[#1A1A18] border border-[#E7E5E0] dark:border-[#2A2A27]">
-          <p className="text-xs text-[#78716C] dark:text-[#A8A29E]">Spent in {selectedMonth}</p>
+          <p className="text-xs text-[#78716C] dark:text-[#A8A29E]">
+            Spent in {formatMonthYearIst(selectedMonth)}
+          </p>
           <p className="mt-1.5 font-mono text-2xl font-semibold tabular-nums text-[#1C1917] dark:text-[#F5F5F0]">
             {formatCurrency(totalSpent, currency, hideBalances)}
           </p>
@@ -288,7 +290,7 @@ export function BudgetsView() {
               </div>
               <div>
                 <label htmlFor="bud-limit" className="block text-sm font-medium text-[#44403C] dark:text-[#D6D3D1] mb-1">
-                  Monthly Limit ({currency})
+                  Monthly Limit (₹ INR)
                 </label>
                 <input
                   id="bud-limit"
@@ -297,7 +299,7 @@ export function BudgetsView() {
                   min="1"
                   value={monthlyLimit}
                   onChange={(e) => setMonthlyLimit(e.target.value)}
-                  placeholder="500"
+                  placeholder="15000"
                   className="w-full px-3.5 py-2.5 text-sm font-mono tabular-nums rounded-lg bg-white dark:bg-[#141413] border border-[#D6D3D1] dark:border-[#333330] text-[#1C1917] dark:text-[#F5F5F0]"
                 />
               </div>

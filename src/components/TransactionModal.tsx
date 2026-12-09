@@ -1,8 +1,9 @@
 import React, { useEffect, useState } from 'react';
 import { X, Wand2 } from 'lucide-react';
 import type { RecurrenceFrequency, Transaction, TransactionType } from '../types/finance';
+import { INDIAN_PAYMENT_METHODS } from '../types/finance';
 import { useFinance } from '../context/FinanceContext';
-import { autoCategorizeTransaction, toIsoDate, validateTransactionInput } from '../utils/finance';
+import { autoCategorizeTransaction, getTodayIstIso, validateTransactionInput } from '../utils/finance';
 
 interface TransactionModalProps {
   open: boolean;
@@ -11,16 +12,6 @@ interface TransactionModalProps {
   defaultDate?: string;
   defaultType?: TransactionType;
 }
-
-const PAYMENT_METHODS = [
-  'Credit Card',
-  'Debit Card',
-  'Bank Transfer',
-  'Apple Pay',
-  'Cash',
-  'Stripe Payout',
-  'Auto-Pay',
-];
 
 export function TransactionModal({
   open,
@@ -36,8 +27,8 @@ export function TransactionModal({
   const [title, setTitle] = useState('');
   const [amount, setAmount] = useState('');
   const [categoryId, setCategoryId] = useState('');
-  const [date, setDate] = useState(defaultDate ?? toIsoDate(new Date()));
-  const [paymentMethod, setPaymentMethod] = useState('Credit Card');
+  const [date, setDate] = useState(defaultDate ?? getTodayIstIso());
+  const [paymentMethod, setPaymentMethod] = useState<string>('UPI');
   const [recurrence, setRecurrence] = useState<RecurrenceFrequency>('none');
   const [tagsInput, setTagsInput] = useState('');
   const [notes, setNotes] = useState('');
@@ -67,8 +58,8 @@ export function TransactionModal({
       setTitle('');
       setAmount('');
       setCategoryId(firstCat);
-      setDate(defaultDate ?? toIsoDate(new Date()));
-      setPaymentMethod(initialType === 'income' ? 'Bank Transfer' : 'Credit Card');
+      setDate(defaultDate ?? getTodayIstIso());
+      setPaymentMethod(initialType === 'income' ? 'Bank Transfer' : 'UPI');
       setRecurrence('none');
       setTagsInput('');
       setNotes('');
@@ -196,7 +187,7 @@ export function TransactionModal({
               type="text"
               value={title}
               onChange={(e) => handleTitleChange(e.target.value)}
-              placeholder="e.g., Whole Foods Market, Monthly Payroll, Netflix"
+              placeholder="e.g., Swiggy, JioFiber, Monthly Salary, Rent"
               className="w-full px-3.5 py-2.5 text-sm rounded-lg bg-white dark:bg-[#141413] border border-[#D6D3D1] dark:border-[#333330] text-[#1C1917] dark:text-[#F5F5F0] focus:outline-none focus:ring-2 focus:ring-[#1C1917] dark:focus:ring-[#F5F5F0]"
             />
             {autoMatchedLabel && (
@@ -212,7 +203,7 @@ export function TransactionModal({
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
             <div>
               <label htmlFor="tx-amount" className="block text-sm font-medium text-[#44403C] dark:text-[#D6D3D1] mb-1">
-                Amount ({workspace?.settings.currency ?? 'USD'})
+                Amount (₹ INR)
               </label>
               <input
                 id="tx-amount"
@@ -229,7 +220,7 @@ export function TransactionModal({
 
             <div>
               <label htmlFor="tx-date" className="block text-sm font-medium text-[#44403C] dark:text-[#D6D3D1] mb-1">
-                Date
+                Date (IST)
               </label>
               <input
                 id="tx-date"
@@ -269,7 +260,7 @@ export function TransactionModal({
 
             <div>
               <label htmlFor="tx-payment" className="block text-sm font-medium text-[#44403C] dark:text-[#D6D3D1] mb-1">
-                Payment Method
+                Payment Mode
               </label>
               <select
                 id="tx-payment"
@@ -277,7 +268,7 @@ export function TransactionModal({
                 onChange={(e) => setPaymentMethod(e.target.value)}
                 className="w-full px-3.5 py-2.5 text-sm rounded-lg bg-white dark:bg-[#141413] border border-[#D6D3D1] dark:border-[#333330] text-[#1C1917] dark:text-[#F5F5F0] focus:outline-none focus:ring-2 focus:ring-[#1C1917] dark:focus:ring-[#F5F5F0]"
               >
-                {PAYMENT_METHODS.map((pm) => (
+                {INDIAN_PAYMENT_METHODS.map((pm) => (
                   <option key={pm} value={pm}>
                     {pm}
                   </option>

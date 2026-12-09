@@ -1,8 +1,9 @@
 import React, { useMemo, useState } from 'react';
 import { Pencil, Plus, Search, Trash2, ArrowUpDown } from 'lucide-react';
 import type { Transaction, TransactionType } from '../types/finance';
+import { INDIAN_PAYMENT_METHODS } from '../types/finance';
 import { useFinance } from '../context/FinanceContext';
-import { formatCurrency, formatShortDate } from '../utils/finance';
+import { formatCurrency, formatIndianDate } from '../utils/finance';
 
 interface TransactionsViewProps {
   onAddTransaction: (defaultType?: TransactionType) => void;
@@ -19,6 +20,7 @@ export function TransactionsView({
   const [typeTab, setTypeTab] = useState<'all' | 'expense' | 'income'>('all');
   const [search, setSearch] = useState('');
   const [categoryFilter, setCategoryFilter] = useState('all');
+  const [paymentFilter, setPaymentFilter] = useState('all');
   const [tagFilter, setTagFilter] = useState('all');
   const [sortBy, setSortBy] = useState<SortKey>('date-desc');
 
@@ -36,6 +38,7 @@ export function TransactionsView({
       .filter((tx) => {
         if (typeTab !== 'all' && tx.type !== typeTab) return false;
         if (categoryFilter !== 'all' && tx.categoryId !== categoryFilter) return false;
+        if (paymentFilter !== 'all' && tx.paymentMethod !== paymentFilter) return false;
         if (tagFilter !== 'all' && !tx.tags.includes(tagFilter)) return false;
         if (q) {
           const catName =
@@ -43,6 +46,7 @@ export function TransactionsView({
           const hit =
             tx.title.toLowerCase().includes(q) ||
             tx.notes.toLowerCase().includes(q) ||
+            tx.paymentMethod.toLowerCase().includes(q) ||
             catName.includes(q) ||
             tx.tags.some((t) => t.toLowerCase().includes(q));
           if (!hit) return false;
@@ -64,7 +68,7 @@ export function TransactionsView({
             return b.date.localeCompare(a.date) || b.createdAt.localeCompare(a.createdAt);
         }
       });
-  }, [workspace, typeTab, search, categoryFilter, tagFilter, sortBy]);
+  }, [workspace, typeTab, search, categoryFilter, paymentFilter, tagFilter, sortBy]);
 
   if (!workspace) return null;
   const { currency, hideBalances } = workspace.settings;
@@ -84,7 +88,7 @@ export function TransactionsView({
             Transactions & Ledger
           </h2>
           <p className="text-sm text-[#78716C] dark:text-[#A8A29E] mt-1">
-            Manage expenses, salary, freelance income, recurring entries, and custom tags.
+            Track UPI, Cash, Bank Transfer, Card, and Net Banking transactions in INR.
           </p>
         </div>
 
@@ -130,7 +134,7 @@ export function TransactionsView({
       </div>
 
       {/* Filter Bar */}
-      <div className="p-4 rounded-xl bg-white dark:bg-[#1A1A18] border border-[#E7E5E0] dark:border-[#2A2A27] flex flex-col lg:flex-row lg:items-center gap-3">
+      <div className="p-4 rounded-xl bg-white dark:bg-[#1A1A18] border border-[#E7E5E0] dark:border-[#2A2A27] flex flex-col xl:flex-row xl:items-center gap-3">
         {/* Segmented Type Filter */}
         <div
           role="tablist"
@@ -156,7 +160,7 @@ export function TransactionsView({
         </div>
 
         {/* Search */}
-        <div className="relative flex-1 min-w-[200px]">
+        <div className="relative flex-1 min-w-[180px]">
           <Search
             className="w-4 h-4 text-[#78716C] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none"
             aria-hidden="true"
@@ -166,7 +170,7 @@ export function TransactionsView({
             value={search}
             onChange={(e) => setSearch(e.target.value)}
             aria-label="Search transactions"
-            placeholder="Search description, category, notes, or tag..."
+            placeholder="Search description, UPI, category, or tag..."
             className="w-full pl-9 pr-3 py-2 text-sm rounded-lg bg-[#FAF9F6] dark:bg-[#141413] border border-[#E7E5E0] dark:border-[#2A2A27] text-[#1C1917] dark:text-[#F5F5F0] focus:outline-none focus:ring-2 focus:ring-[#1C1917] dark:focus:ring-[#F5F5F0]"
           />
         </div>
@@ -182,6 +186,21 @@ export function TransactionsView({
           {workspace.categories.map((cat) => (
             <option key={cat.id} value={cat.id}>
               {cat.name}
+            </option>
+          ))}
+        </select>
+
+        {/* Payment Mode Filter */}
+        <select
+          aria-label="Filter by payment mode"
+          value={paymentFilter}
+          onChange={(e) => setPaymentFilter(e.target.value)}
+          className="px-3 py-2 text-xs rounded-lg bg-[#FAF9F6] dark:bg-[#141413] border border-[#E7E5E0] dark:border-[#2A2A27] text-[#1C1917] dark:text-[#F5F5F0]"
+        >
+          <option value="all">All Payment Modes</option>
+          {INDIAN_PAYMENT_METHODS.map((pm) => (
+            <option key={pm} value={pm}>
+              {pm}
             </option>
           ))}
         </select>
@@ -231,6 +250,7 @@ export function TransactionsView({
               onClick={() => {
                 setSearch('');
                 setCategoryFilter('all');
+                setPaymentFilter('all');
                 setTagFilter('all');
                 setTypeTab('all');
               }}
@@ -247,7 +267,7 @@ export function TransactionsView({
                   <th className="py-3 px-4">Date</th>
                   <th className="py-3 px-4">Description</th>
                   <th className="py-3 px-4">Category</th>
-                  <th className="py-3 px-4 hidden md:table-cell">Method</th>
+                  <th className="py-3 px-4 hidden md:table-cell">Mode</th>
                   <th className="py-3 px-4 text-right">Amount</th>
                   <th className="py-3 px-4 text-right">Actions</th>
                 </tr>
@@ -261,7 +281,7 @@ export function TransactionsView({
                       className="hover:bg-[#FAF9F6] dark:hover:bg-[#1F1F1C] transition-colors"
                     >
                       <td className="py-3 px-4 font-mono text-xs tabular-nums text-[#57534E] dark:text-[#A8A29E] whitespace-nowrap">
-                        {formatShortDate(tx.date)}
+                        {formatIndianDate(tx.date)}
                       </td>
                       <td className="py-3 px-4 min-w-[200px]">
                         <p className="font-medium text-[#1C1917] dark:text-[#F5F5F0]">{tx.title}</p>

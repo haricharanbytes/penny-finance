@@ -1,7 +1,7 @@
 import React, { useMemo, useState } from 'react';
 import { ChevronLeft, ChevronRight, Plus } from 'lucide-react';
 import { useFinance } from '../context/FinanceContext';
-import { formatCurrency, formatShortDate, toIsoDate } from '../utils/finance';
+import { formatCurrency, formatIndianDate, getIstReferenceDate, getTodayIstIso } from '../utils/finance';
 
 interface CalendarViewProps {
   onAddTransactionForDate: (dateIso: string) => void;
@@ -9,15 +9,15 @@ interface CalendarViewProps {
 
 export function CalendarView({ onAddTransactionForDate }: CalendarViewProps) {
   const { workspace } = useFinance();
-  const today = useMemo(() => new Date(), []);
-  const todayIso = useMemo(() => toIsoDate(today), [today]);
+  const today = useMemo(() => getIstReferenceDate(), []);
+  const todayIso = useMemo(() => getTodayIstIso(), []);
 
   const [viewYear, setViewYear] = useState(today.getFullYear());
   const [viewMonth, setViewMonth] = useState(today.getMonth());
   const [selectedDate, setSelectedDate] = useState(todayIso);
 
   const monthLabel = useMemo(() => {
-    return new Date(viewYear, viewMonth, 1).toLocaleDateString('en-US', {
+    return new Date(viewYear, viewMonth, 1).toLocaleDateString('en-IN', {
       month: 'long',
       year: 'numeric',
     });
@@ -192,7 +192,7 @@ export function CalendarView({ onAddTransactionForDate }: CalendarViewProps) {
                   key={cell.iso}
                   type="button"
                   onClick={() => setSelectedDate(cell.iso!)}
-                  aria-label={`Select ${formatShortDate(cell.iso)}`}
+                  aria-label={`Select ${formatIndianDate(cell.iso)}`}
                   aria-pressed={isSelected}
                   className={`min-h-[76px] sm:min-h-[88px] p-2 rounded-lg border text-left flex flex-col justify-between transition-colors ${
                     isSelected
@@ -248,8 +248,8 @@ export function CalendarView({ onAddTransactionForDate }: CalendarViewProps) {
             <div className="flex items-center justify-between gap-2 pb-3 border-b border-[#E7E5E0] dark:border-[#2A2A27]">
               <div>
                 <p className="text-xs text-[#78716C] dark:text-[#A8A29E]">Selected Day</p>
-                <h3 className="text-base font-semibold text-[#1C1917] dark:text-[#F5F5F0]">
-                  {formatShortDate(selectedDate)}
+                <h3 className="text-base font-semibold text-[#1C1917] dark:text-[#F5F5F0] font-mono tabular-nums">
+                  {formatIndianDate(selectedDate)}
                 </h3>
               </div>
               <button

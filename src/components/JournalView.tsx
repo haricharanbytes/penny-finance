@@ -2,7 +2,7 @@ import React, { useMemo, useState } from 'react';
 import { Pencil, Plus, Search, Trash2, X } from 'lucide-react';
 import type { JournalEntry } from '../types/finance';
 import { useFinance } from '../context/FinanceContext';
-import { formatCurrency, formatShortDate, toIsoDate } from '../utils/finance';
+import { formatCurrency, formatIndianDate, getTodayIstIso } from '../utils/finance';
 
 const ENTRY_CATEGORIES: { value: JournalEntry['category']; label: string }[] = [
   { value: 'activity', label: 'Daily Activity' },
@@ -18,7 +18,7 @@ export function JournalView() {
   const [modalOpen, setModalOpen] = useState(false);
   const [editing, setEditing] = useState<JournalEntry | null>(null);
 
-  const [date, setDate] = useState(() => toIsoDate(new Date()));
+  const [date, setDate] = useState(() => getTodayIstIso());
   const [title, setTitle] = useState('');
   const [content, setContent] = useState('');
   const [category, setCategory] = useState<JournalEntry['category']>('activity');
@@ -50,7 +50,7 @@ export function JournalView() {
 
   const openNew = () => {
     setEditing(null);
-    setDate(toIsoDate(new Date()));
+    setDate(getTodayIstIso());
     setTitle('');
     setContent('');
     setCategory('activity');
@@ -212,7 +212,7 @@ export function JournalView() {
                 <div className="flex items-start justify-between gap-4">
                   <div className="space-y-1">
                     <p className="text-xs text-[#78716C] dark:text-[#A8A29E] font-mono tabular-nums">
-                      {formatShortDate(entry.date)} · {catLabel} · {entry.mood}
+                      {formatIndianDate(entry.date)} · {catLabel} · {entry.mood}
                       {entry.relatedAmount !== undefined && (
                         <> · {formatCurrency(entry.relatedAmount, currency, hideBalances)}</>
                       )}
@@ -358,7 +358,7 @@ export function JournalView() {
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
                   <label htmlFor="jr-amount" className="block text-sm font-medium text-[#44403C] dark:text-[#D6D3D1] mb-1">
-                    Related Amount (optional)
+                    Related Amount (₹ INR, optional)
                   </label>
                   <input
                     id="jr-amount"

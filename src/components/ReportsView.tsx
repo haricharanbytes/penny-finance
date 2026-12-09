@@ -4,25 +4,37 @@ import { useFinance } from '../context/FinanceContext';
 import {
   computeCategoryBreakdown,
   formatCurrency,
-  formatShortDate,
-  toIsoDate,
+  formatIndianDate,
+  formatMonthYearIst,
+  getFinancialYearFromStartYear,
+  getIndianFinancialYear,
+  getTodayIstIso,
   transactionsToCsv,
 } from '../utils/finance';
 import { downloadFinancialPdfReport } from '../utils/pdfExport';
 
 export function ReportsView() {
   const { workspace } = useFinance();
-  const todayIso = useMemo(() => toIsoDate(new Date()), []);
-  const [periodMode, setPeriodMode] = useState<'monthly' | 'yearly'>('monthly');
+  const todayIso = useMemo(() => getTodayIstIso(), []);
+  const currentFy = useMemo(() => getIndianFinancialYear(todayIso), [todayIso]);
+
+  const [periodMode, setPeriodMode] = useState<'monthly' | 'fy'>('monthly');
   const [selectedMonth, setSelectedMonth] = useState(todayIso.slice(0, 7));
-  const [selectedYear, setSelectedYear] = useState(todayIso.slice(0, 4));
+  const [selectedFyStart, setSelectedFyStart] = useState<number>(currentFy.startYear);
   const [exportNotice, setExportNotice] = useState<string | null>(null);
 
-  const availableYears = useMemo(() => {
-    const years = new Set<string>([todayIso.slice(0, 4)]);
-    workspace?.transactions.forEach((tx) => years.add(tx.date.slice(0, 4)));
-    return Array.from(years).sort((a, b) => b.localeCompare(a));
-  }, [workspace, todayIso]);
+  const availableFyStartYears = useMemo(() => {
+    const years = new Set<number>([currentFy.startYear]);
+    workspace?.transactions.forEach((tx) => {
+      years.add(getIndianFinancialYear(tx.date).startYear);
+    });
+    return Array.from(years).sort((a, b) => b - a);
+  }, [workspace, currentFy.startYear]);
+
+  const activeFy = useMemo(
+    () => getFinancialYearFromStartYear(selectedFyStart),
+    [selectedFyStart]
+  );
 
   const reportTx = useMemo(() => {
     if (!workspace) return [];
@@ -30,10 +42,10 @@ export function ReportsView() {
       .filter((tx) =>
         periodMode === 'monthly'
           ? tx.date.startsWith(selectedMonth)
-          : tx.date.startsWith(selectedYear)
+          : tx.date >= activeFy.startIso && tx.date <= activeFy.endIso
       )
       .sort((a, b) => b.date.localeCompare(a.date));
-  }, [workspace, periodMode, selectedMonth, selectedYear]);
+  }, [workspace, periodMode, selectedMonth, activeFy]);
 
   const expenseBreakdown = useMemo(() => {
     if (!workspace) return [];
@@ -45,11 +57,8 @@ export function ReportsView() {
 
   const periodLabel =
     periodMode === 'monthly'
-      ? new Date(`${selectedMonth}-01T00:00:00`).toLocaleDateString('en-US', {
-          month: 'long',
-          year: 'numeric',
-        })
-      : `Full Year ${selectedYear}`;
+      ? formatMonthYearIst(selectedMonth)
+      : `${activeFy.label} (${formatIndianDate(activeFy.startIso)} – ${formatIndianDate(activeFy.endIso)})`;
 
   const totalIncome = reportTx
     .filter((t) => t.type === 'income')
@@ -66,7 +75,9 @@ export function ReportsView() {
     const url = URL.createObjectURL(blob);
     const link = document.createElement('a');
     link.href = url;
-    const safeName = periodLabel.toLowerCase().replace(/[^a-z0-9]+/g, '-');
+    const safeName = (periodMode === 'monthly' ? selectedMonth : activeFy.label)
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '-');
     link.download = `alder-statement-${safeName}.csv`;
     document.body.appendChild(link);
     link.click();
@@ -77,10 +88,12 @@ export function ReportsView() {
 
   const handleExportPdf = () => {
     downloadFinancialPdfReport({
-      title: periodMode === 'monthly' ? 'Monthly Financial Report' : 'Annual Financial Report',
+      title:
+        periodMode === 'monthly'
+          ? 'Monthly Financial Report'
+          : 'Indian Financial Year Report (Apr–Mar)',
       periodLabel,
       userName: workspace.profile.name,
-      currency,
       transactions: reportTx,
       categories: workspace.categories,
       goals: workspace.goals,
@@ -96,7 +109,7 @@ export function ReportsView() {
             Financial Reports
           </h2>
           <p className="text-sm text-[#78716C] dark:text-[#A8A29E] mt-1">
-            Generate structured monthly or yearly statements and download them in CSV or PDF format.
+            Generate monthly or Indian Financial Year (April–March) INR statements in CSV and PDF format.
           </p>
         </div>
 
@@ -132,7 +145,7 @@ export function ReportsView() {
 
       {/* Period Picker */}
       <div className="p-4 rounded-xl bg-white dark:bg-[#1A1A18] border border-[#E7E5E0] dark:border-[#2A2A27] flex flex-wrap items-center justify-between gap-4">
-        <div className="flex items-center gap-3">
+        <div className="flex flex-wrap items-center gap-3">
           <div
             role="tablist"
             aria-label="Report period mode"
@@ -154,15 +167,15 @@ export function ReportsView() {
             <button
               type="button"
               role="tab"
-              aria-selected={periodMode === 'yearly'}
-              onClick={() => setPeriodMode('yearly')}
+              aria-selected={periodMode === 'fy'}
+              onClick={() => setPeriodMode('fy')}
               className={`px-3 py-1.5 text-xs font-medium rounded-md whitespace-nowrap ${
-                periodMode === 'yearly'
+                periodMode === 'fy'
                   ? 'bg-white dark:bg-[#1A1A18] text-[#1C1917] dark:text-[#F5F5F0] shadow-xs'
                   : 'text-[#57534E] dark:text-[#A8A29E]'
               }`}
             >
-              Yearly
+              Financial Year (Apr–Mar)
             </button>
           </div>
 
@@ -176,23 +189,26 @@ export function ReportsView() {
             />
           ) : (
             <select
-              aria-label="Report year"
-              value={selectedYear}
-              onChange={(e) => setSelectedYear(e.target.value)}
+              aria-label="Indian Financial Year"
+              value={selectedFyStart}
+              onChange={(e) => setSelectedFyStart(Number(e.target.value))}
               className="px-3 py-1.5 text-xs font-mono tabular-nums rounded-lg bg-[#FAF9F6] dark:bg-[#141413] border border-[#D6D3D1] dark:border-[#333330] text-[#1C1917] dark:text-[#F5F5F0]"
             >
-              {availableYears.map((yr) => (
-                <option key={yr} value={yr}>
-                  {yr}
-                </option>
-              ))}
+              {availableFyStartYears.map((startYear) => {
+                const fy = getFinancialYearFromStartYear(startYear);
+                return (
+                  <option key={startYear} value={startYear}>
+                    {fy.label} ({formatIndianDate(fy.startIso)} – {formatIndianDate(fy.endIso)})
+                  </option>
+                );
+              })}
             </select>
           )}
         </div>
 
         <p className="text-xs text-[#78716C] dark:text-[#A8A29E] flex items-center gap-1.5">
           <Download className="w-3.5 h-3.5" aria-hidden="true" />
-          <span>Statement preview · {periodLabel}</span>
+          <span>Statement preview · {periodMode === 'monthly' ? periodLabel : activeFy.label}</span>
         </p>
       </div>
 
@@ -206,7 +222,7 @@ export function ReportsView() {
             </h3>
           </div>
           <p className="text-xs text-[#78716C] dark:text-[#A8A29E]">
-            Account holder: {workspace.profile.name} · Currency: {currency}
+            Account holder: {workspace.profile.name} · Currency: INR (₹) · IST
           </p>
         </div>
 
@@ -254,7 +270,7 @@ export function ReportsView() {
                   <tr className="border-b border-[#E7E5E0] dark:border-[#2A2A27] text-xs text-[#78716C] dark:text-[#A8A29E]">
                     <th className="py-2.5 pr-4 font-medium">Category</th>
                     <th className="py-2.5 px-4 font-medium text-right">Entries</th>
-                    <th className="py-2.5 px-4 font-medium text-right">Amount</th>
+                    <th className="py-2.5 px-4 font-medium text-right">Amount (₹)</th>
                     <th className="py-2.5 pl-4 font-medium text-right">Share</th>
                   </tr>
                 </thead>
@@ -271,7 +287,7 @@ export function ReportsView() {
                         {formatCurrency(row.amount, currency, hideBalances)}
                       </td>
                       <td className="py-2.5 pl-4 text-right font-mono text-xs tabular-nums text-[#57534E] dark:text-[#D6D3D1]">
-                        {row.share}%
+                        {row.share === 0 && row.amount > 0 ? '<1' : row.share}%
                       </td>
                     </tr>
                   ))}
@@ -298,9 +314,10 @@ export function ReportsView() {
                     <span className="font-medium text-[#1C1917] dark:text-[#F5F5F0]">
                       {tx.title}
                     </span>
-                    <span className="ml-2 text-xs text-[#78716C] dark:text-[#A8A29E]">
-                      {formatShortDate(tx.date)} ·{' '}
-                      {workspace.categories.find((c) => c.id === tx.categoryId)?.name ?? 'General'}
+                    <span className="ml-2 text-xs text-[#78716C] dark:text-[#A8A29E] font-mono tabular-nums">
+                      {formatIndianDate(tx.date)} ·{' '}
+                      {workspace.categories.find((c) => c.id === tx.categoryId)?.name ?? 'General'} ·{' '}
+                      {tx.paymentMethod}
                     </span>
                   </div>
                   <span

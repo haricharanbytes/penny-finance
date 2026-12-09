@@ -19,9 +19,11 @@ import {
   evaluateBudgets,
   filterTransactionsByTimeframe,
   formatCurrency,
-  formatShortDate,
+  formatIndianDate,
   generateFinancialInsights,
-  toIsoDate,
+  getIndianFinancialYear,
+  getIstReferenceDate,
+  getTodayIstIso,
 } from '../utils/finance';
 
 interface DashboardViewProps {
@@ -29,20 +31,24 @@ interface DashboardViewProps {
   onAddTransaction: () => void;
 }
 
-const TIMEFRAMES: { value: TimeframeFilter; label: string }[] = [
-  { value: 'daily', label: 'Daily' },
-  { value: 'weekly', label: 'Weekly' },
-  { value: 'monthly', label: 'Monthly' },
-  { value: 'yearly', label: 'Yearly' },
-];
-
 export function DashboardView({ onNavigate, onAddTransaction }: DashboardViewProps) {
   const { workspace } = useFinance();
   const [timeframe, setTimeframe] = useState<TimeframeFilter>('monthly');
 
-  const today = useMemo(() => new Date(), []);
-  const todayIso = useMemo(() => toIsoDate(today), [today]);
+  const today = useMemo(() => getIstReferenceDate(), []);
+  const todayIso = useMemo(() => getTodayIstIso(), []);
   const monthKey = todayIso.slice(0, 7);
+  const currentFy = useMemo(() => getIndianFinancialYear(todayIso), [todayIso]);
+
+  const timeframes: { value: TimeframeFilter; label: string }[] = useMemo(
+    () => [
+      { value: 'daily', label: 'Daily' },
+      { value: 'weekly', label: 'Weekly' },
+      { value: 'monthly', label: 'Monthly' },
+      { value: 'fy', label: currentFy.label },
+    ],
+    [currentFy.label]
+  );
 
   const metrics = useMemo(() => {
     if (!workspace) return null;
@@ -94,6 +100,7 @@ export function DashboardView({ onNavigate, onAddTransaction }: DashboardViewPro
   const isDark = theme === 'dark';
   const gridColor = isDark ? '#2A2A27' : '#ECEAE4';
   const axisColor = isDark ? '#A8A29E' : '#78716C';
+  const activeTimeframeLabel = timeframes.find((t) => t.value === timeframe)?.label ?? 'Monthly';
 
   const recentTx = [...workspace.transactions]
     .sort((a, b) => b.date.localeCompare(a.date))
@@ -107,8 +114,8 @@ export function DashboardView({ onNavigate, onAddTransaction }: DashboardViewPro
           <h2 className="text-2xl font-semibold tracking-tight text-[#1C1917] dark:text-[#F5F5F0]">
             Financial Overview
           </h2>
-          <p className="text-sm text-[#78716C] dark:text-[#A8A29E] mt-1">
-            {workspace.profile.name} · {formatShortDate(todayIso)}
+          <p className="text-sm text-[#78716C] dark:text-[#A8A29E] mt-1 font-mono tabular-nums">
+            {workspace.profile.name} · {formatIndianDate(todayIso)} (IST) · {currentFy.label}
           </p>
         </div>
 
@@ -117,7 +124,7 @@ export function DashboardView({ onNavigate, onAddTransaction }: DashboardViewPro
           aria-label="Dashboard timeframe filter"
           className="inline-flex items-center p-1 rounded-lg bg-[#ECEAE4] dark:bg-[#1F1F1C] self-start sm:self-auto"
         >
-          {TIMEFRAMES.map((tf) => (
+          {timeframes.map((tf) => (
             <button
               key={tf.value}
               type="button"
@@ -174,7 +181,7 @@ export function DashboardView({ onNavigate, onAddTransaction }: DashboardViewPro
 
         <div className="p-5 rounded-xl bg-white dark:bg-[#1A1A18] border border-[#E7E5E0] dark:border-[#2A2A27]">
           <p className="text-xs font-medium text-[#78716C] dark:text-[#A8A29E]">
-            {TIMEFRAMES.find((t) => t.value === timeframe)?.label} Income
+            {activeTimeframeLabel} Income
           </p>
           <p
             data-testid="kpi-income"
@@ -199,7 +206,7 @@ export function DashboardView({ onNavigate, onAddTransaction }: DashboardViewPro
 
         <div className="p-5 rounded-xl bg-white dark:bg-[#1A1A18] border border-[#E7E5E0] dark:border-[#2A2A27]">
           <p className="text-xs font-medium text-[#78716C] dark:text-[#A8A29E]">
-            {TIMEFRAMES.find((t) => t.value === timeframe)?.label} Expenses
+            {activeTimeframeLabel} Expenses
           </p>
           <p
             data-testid="kpi-expenses"
@@ -332,7 +339,7 @@ export function DashboardView({ onNavigate, onAddTransaction }: DashboardViewPro
                   Top Categories
                 </h3>
                 <p className="text-xs text-[#78716C] dark:text-[#A8A29E] mt-0.5">
-                  {TIMEFRAMES.find((t) => t.value === timeframe)?.label} expense share
+                  {activeTimeframeLabel} expense share
                 </p>
               </div>
               <button
@@ -441,7 +448,7 @@ export function DashboardView({ onNavigate, onAddTransaction }: DashboardViewPro
                         {tx.title}
                       </p>
                       <p className="text-xs text-[#78716C] dark:text-[#A8A29E] mt-0.5 truncate">
-                        {catName} · {formatShortDate(tx.date)}
+                        {catName} · {formatIndianDate(tx.date)} · {tx.paymentMethod}
                         {tx.recurrence !== 'none' ? ` · ${tx.recurrence}` : ''}
                       </p>
                     </div>

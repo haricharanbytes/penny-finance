@@ -1,23 +1,23 @@
 import React, { useRef, useState } from 'react';
 import { CheckCircle2, Download, Plus, Trash2, Upload, Shield, LogOut } from 'lucide-react';
-import type { CurrencyCode, TransactionType } from '../types/finance';
+import type { TransactionType } from '../types/finance';
 import { useFinance } from '../context/FinanceContext';
-import { CURRENCY_META, validateWorkspaceImport } from '../utils/finance';
-import { updateAccountPassword } from '../utils/authStore';
+import { getTodayIstIso, validateWorkspaceImport } from '../utils/finance';
 
 const SWATCH_COLORS = ['#44403C', '#15803D', '#0F766E', '#0369A1', '#4F46E5', '#6D28D9', '#B45309', '#BE185D'];
 
 export function SettingsView() {
   const {
-    account,
+    authStatus,
     workspace,
     updateProfile,
     updateSettings,
     addCategory,
     deleteCategory,
     importWorkspace,
-    resetToDemoData,
+    resetToSampleData,
     clearAllWorkspaceData,
+    changePassword,
     signOut,
   } = useFinance();
 
@@ -26,7 +26,7 @@ export function SettingsView() {
   const [name, setName] = useState(workspace?.profile.name ?? '');
   const [email, setEmail] = useState(workspace?.profile.email ?? '');
   const [incomeTarget, setIncomeTarget] = useState(
-    String(workspace?.profile.monthlyIncomeTarget ?? 6500)
+    String(workspace?.profile.monthlyIncomeTarget ?? 150000)
   );
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -39,9 +39,10 @@ export function SettingsView() {
   // Password change
   const [currentPw, setCurrentPw] = useState('');
   const [newPw, setNewPw] = useState('');
+  const [pwSubmitting, setPwSubmitting] = useState(false);
   const [confirmClear, setConfirmClear] = useState(false);
 
-  if (!workspace || !account) return null;
+  if (!workspace || !authStatus) return null;
 
   const showNotice = (msg: string) => {
     setErrorMsg(null);
@@ -70,7 +71,11 @@ export function SettingsView() {
       setErrorMsg('Category name must be at least 2 characters.');
       return;
     }
-    if (workspace.categories.some((c) => c.name.toLowerCase() === clean.toLowerCase() && c.type === catType)) {
+    if (
+      workspace.categories.some(
+        (c) => c.name.toLowerCase() === clean.toLowerCase() && c.type === catType
+      )
+    ) {
       setErrorMsg('A category with this name already exists.');
       return;
     }
@@ -85,7 +90,7 @@ export function SettingsView() {
     const url = URL.createObjectURL(blob);
     const link = document.createElement('a');
     link.href = url;
-    link.download = `alder-backup-${new Date().toISOString().slice(0, 10)}.json`;
+    link.download = `alder-backup-${getTodayIstIso()}.json`;
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);
@@ -117,14 +122,17 @@ export function SettingsView() {
 
   const handlePasswordChange = async (e: React.FormEvent) => {
     e.preventDefault();
-    const res = await updateAccountPassword(account.id, currentPw, newPw);
+    setErrorMsg(null);
+    setPwSubmitting(true);
+    const res = await changePassword(currentPw, newPw);
+    setPwSubmitting(false);
     if (!res.ok) {
       setErrorMsg(res.error ?? 'Failed to update password.');
       return;
     }
     setCurrentPw('');
     setNewPw('');
-    showNotice('Account password updated securely.');
+    showNotice('Password updated and hashed securely on the server.');
   };
 
   const customCategories = workspace.categories.filter((c) => c.isCustom);
@@ -136,7 +144,7 @@ export function SettingsView() {
           Settings & Preferences
         </h2>
         <p className="text-sm text-[#78716C] dark:text-[#A8A29E] mt-1">
-          Configure your profile, currency, appearance, custom categories, backups, and privacy controls.
+          Configure your personal profile, appearance, custom categories, backups, and private access controls.
         </p>
       </div>
 
@@ -161,7 +169,14 @@ export function SettingsView() {
 
       {/* Profile */}
       <section className="p-6 rounded-xl bg-white dark:bg-[#1A1A18] border border-[#E7E5E0] dark:border-[#2A2A27] space-y-4">
-        <h3 className="text-base font-semibold text-[#1C1917] dark:text-[#F5F5F0]">Profile</h3>
+        <div className="flex items-center justify-between gap-2">
+          <h3 className="text-base font-semibold text-[#1C1917] dark:text-[#F5F5F0]">Profile</h3>
+          {authStatus.username && (
+            <span className="font-mono text-xs text-[#78716C] dark:text-[#A8A29E]">
+              Owner login: @{authStatus.username}
+            </span>
+          )}
+        </div>
         <form onSubmit={handleProfileSave} className="grid grid-cols-1 sm:grid-cols-3 gap-4">
           <div>
             <label htmlFor="set-name" className="block text-xs font-medium text-[#57534E] dark:text-[#A8A29E] mb-1">
@@ -177,7 +192,7 @@ export function SettingsView() {
           </div>
           <div>
             <label htmlFor="set-email" className="block text-xs font-medium text-[#57534E] dark:text-[#A8A29E] mb-1">
-              Email
+              Email (for statements)
             </label>
             <input
               id="set-email"
@@ -189,7 +204,7 @@ export function SettingsView() {
           </div>
           <div>
             <label htmlFor="set-target" className="block text-xs font-medium text-[#57534E] dark:text-[#A8A29E] mb-1">
-              Monthly Income Target ({workspace.settings.currency})
+              Monthly Income Target (₹ INR)
             </label>
             <input
               id="set-target"
@@ -211,12 +226,12 @@ export function SettingsView() {
         </form>
       </section>
 
-      {/* Appearance & Currency */}
+      {/* Appearance & India Localization */}
       <section className="p-6 rounded-xl bg-white dark:bg-[#1A1A18] border border-[#E7E5E0] dark:border-[#2A2A27] space-y-5">
         <h3 className="text-base font-semibold text-[#1C1917] dark:text-[#F5F5F0]">
-          Display & Regional
+          Display & India Localization
         </h3>
-        <div className="grid grid-cols-1 sm:grid-cols-3 gap-5">
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-5">
           <div>
             <p className="text-xs font-medium text-[#57534E] dark:text-[#A8A29E] mb-2">Theme</p>
             <div className="grid grid-cols-2 p-1 rounded-lg bg-[#ECEAE4] dark:bg-[#242420]">
@@ -248,24 +263,6 @@ export function SettingsView() {
           </div>
 
           <div>
-            <label htmlFor="set-currency" className="block text-xs font-medium text-[#57534E] dark:text-[#A8A29E] mb-2">
-              Currency
-            </label>
-            <select
-              id="set-currency"
-              value={workspace.settings.currency}
-              onChange={(e) => updateSettings({ currency: e.target.value as CurrencyCode })}
-              className="w-full px-3 py-2 text-sm rounded-lg bg-[#FAF9F6] dark:bg-[#141413] border border-[#D6D3D1] dark:border-[#333330] text-[#1C1917] dark:text-[#F5F5F0]"
-            >
-              {(Object.keys(CURRENCY_META) as CurrencyCode[]).map((code) => (
-                <option key={code} value={code}>
-                  {code} — {CURRENCY_META[code].label}
-                </option>
-              ))}
-            </select>
-          </div>
-
-          <div>
             <label htmlFor="set-week" className="block text-xs font-medium text-[#57534E] dark:text-[#A8A29E] mb-2">
               Calendar Week Starts On
             </label>
@@ -280,6 +277,33 @@ export function SettingsView() {
               <option value="monday">Monday</option>
               <option value="sunday">Sunday</option>
             </select>
+          </div>
+        </div>
+
+        <div className="pt-4 border-t border-[#ECEAE4] dark:border-[#262623] grid grid-cols-2 sm:grid-cols-4 gap-4 text-xs">
+          <div>
+            <p className="text-[#78716C] dark:text-[#A8A29E]">Currency</p>
+            <p className="mt-0.5 font-mono font-medium text-[#1C1917] dark:text-[#F5F5F0]">
+              INR (₹)
+            </p>
+          </div>
+          <div>
+            <p className="text-[#78716C] dark:text-[#A8A29E]">Number Format</p>
+            <p className="mt-0.5 font-mono font-medium text-[#1C1917] dark:text-[#F5F5F0]">
+              ₹1,00,000.00
+            </p>
+          </div>
+          <div>
+            <p className="text-[#78716C] dark:text-[#A8A29E]">Date & Timezone</p>
+            <p className="mt-0.5 font-mono font-medium text-[#1C1917] dark:text-[#F5F5F0]">
+              DD/MM/YYYY · IST
+            </p>
+          </div>
+          <div>
+            <p className="text-[#78716C] dark:text-[#A8A29E]">Financial Year</p>
+            <p className="mt-0.5 font-mono font-medium text-[#1C1917] dark:text-[#F5F5F0]">
+              April – March
+            </p>
           </div>
         </div>
       </section>
@@ -305,7 +329,7 @@ export function SettingsView() {
               type="text"
               value={catName}
               onChange={(e) => setCatName(e.target.value)}
-              placeholder="e.g., Pet Care, Photography, Royalties"
+              placeholder="e.g., Domestic Help, Society Maintenance, Tax Saving"
               className="w-full px-3 py-2 text-sm rounded-lg bg-[#FAF9F6] dark:bg-[#141413] border border-[#D6D3D1] dark:border-[#333330] text-[#1C1917] dark:text-[#F5F5F0]"
             />
           </div>
@@ -381,17 +405,17 @@ export function SettingsView() {
         <div className="flex items-center gap-2">
           <Shield className="w-4 h-4 text-[#57534E] dark:text-[#A8A29E]" aria-hidden="true" />
           <h3 className="text-base font-semibold text-[#1C1917] dark:text-[#F5F5F0]">
-            Privacy & Security
+            Privacy & Private Access
           </h3>
         </div>
 
         <label className="flex items-center justify-between gap-4 cursor-pointer">
           <div>
             <p className="text-sm font-medium text-[#1C1917] dark:text-[#F5F5F0]">
-              Privacy Mode (Hide Monetary Balances)
+              Privacy Mode (Hide Rupee Balances)
             </p>
             <p className="text-xs text-[#78716C] dark:text-[#A8A29E]">
-              Mask dollar amounts across dashboards and tables when sharing your screen.
+              Mask INR amounts across dashboards and tables when sharing your screen.
             </p>
           </div>
           <input
@@ -402,43 +426,56 @@ export function SettingsView() {
           />
         </label>
 
-        <form
-          onSubmit={handlePasswordChange}
-          className="pt-4 border-t border-[#ECEAE4] dark:border-[#262623] grid grid-cols-1 sm:grid-cols-3 gap-3 items-end"
-        >
-          <div>
-            <label htmlFor="pw-curr" className="block text-xs font-medium text-[#57534E] dark:text-[#A8A29E] mb-1">
-              Current Password
-            </label>
-            <input
-              id="pw-curr"
-              type="password"
-              value={currentPw}
-              onChange={(e) => setCurrentPw(e.target.value)}
-              placeholder={account.isDemo ? 'Optional in demo' : 'Current password'}
-              className="w-full px-3 py-2 text-sm rounded-lg bg-[#FAF9F6] dark:bg-[#141413] border border-[#D6D3D1] dark:border-[#333330] text-[#1C1917] dark:text-[#F5F5F0]"
-            />
+        {authStatus.usesEnvCredentials ? (
+          <div className="pt-4 border-t border-[#ECEAE4] dark:border-[#262623]">
+            <p className="text-xs text-[#57534E] dark:text-[#A8A29E]">
+              Credentials are managed via server environment secrets (<code className="font-mono">OWNER_USERNAME</code> and <code className="font-mono">OWNER_PASSWORD</code>). Update them in your environment configuration to rotate your password.
+            </p>
           </div>
-          <div>
-            <label htmlFor="pw-new" className="block text-xs font-medium text-[#57534E] dark:text-[#A8A29E] mb-1">
-              New Password
-            </label>
-            <input
-              id="pw-new"
-              type="password"
-              value={newPw}
-              onChange={(e) => setNewPw(e.target.value)}
-              placeholder="Minimum 6 characters"
-              className="w-full px-3 py-2 text-sm rounded-lg bg-[#FAF9F6] dark:bg-[#141413] border border-[#D6D3D1] dark:border-[#333330] text-[#1C1917] dark:text-[#F5F5F0]"
-            />
-          </div>
-          <button
-            type="submit"
-            className="px-4 py-2 text-xs font-medium rounded-lg border border-[#D6D3D1] dark:border-[#333330] text-[#1C1917] dark:text-[#F5F5F0] hover:bg-[#F5F5F4] dark:hover:bg-[#242420]"
+        ) : (
+          <form
+            onSubmit={handlePasswordChange}
+            className="pt-4 border-t border-[#ECEAE4] dark:border-[#262623] grid grid-cols-1 sm:grid-cols-3 gap-3 items-end"
           >
-            Update Password
-          </button>
-        </form>
+            <div>
+              <label htmlFor="pw-curr" className="block text-xs font-medium text-[#57534E] dark:text-[#A8A29E] mb-1">
+                Current Password
+              </label>
+              <input
+                id="pw-curr"
+                type="password"
+                autoComplete="current-password"
+                required
+                value={currentPw}
+                onChange={(e) => setCurrentPw(e.target.value)}
+                placeholder="Enter current password"
+                className="w-full px-3 py-2 text-sm rounded-lg bg-[#FAF9F6] dark:bg-[#141413] border border-[#D6D3D1] dark:border-[#333330] text-[#1C1917] dark:text-[#F5F5F0]"
+              />
+            </div>
+            <div>
+              <label htmlFor="pw-new" className="block text-xs font-medium text-[#57534E] dark:text-[#A8A29E] mb-1">
+                New Password
+              </label>
+              <input
+                id="pw-new"
+                type="password"
+                autoComplete="new-password"
+                required
+                value={newPw}
+                onChange={(e) => setNewPw(e.target.value)}
+                placeholder="Minimum 8 characters"
+                className="w-full px-3 py-2 text-sm rounded-lg bg-[#FAF9F6] dark:bg-[#141413] border border-[#D6D3D1] dark:border-[#333330] text-[#1C1917] dark:text-[#F5F5F0]"
+              />
+            </div>
+            <button
+              type="submit"
+              disabled={pwSubmitting}
+              className="px-4 py-2 text-xs font-medium rounded-lg border border-[#D6D3D1] dark:border-[#333330] text-[#1C1917] dark:text-[#F5F5F0] hover:bg-[#F5F5F4] dark:hover:bg-[#242420] disabled:opacity-50"
+            >
+              {pwSubmitting ? 'Updating...' : 'Update Password'}
+            </button>
+          </form>
+        )}
       </section>
 
       {/* Data Backup & Controls */}
@@ -448,7 +485,7 @@ export function SettingsView() {
             Data Backup & Account Controls
           </h3>
           <p className="text-xs text-[#78716C] dark:text-[#A8A29E] mt-0.5">
-            Export a full JSON snapshot of your workspace, restore from a previous backup, or reset data.
+            Export a full JSON snapshot of your private ledger, restore from a previous backup, or reset data.
           </p>
         </div>
 
@@ -480,9 +517,9 @@ export function SettingsView() {
 
           <button
             type="button"
-            onClick={() => {
-              resetToDemoData();
-              showNotice('Restored sample demo dataset.');
+            onClick={async () => {
+              await resetToSampleData();
+              showNotice('Restored Indian sample dataset.');
             }}
             className="px-3.5 py-2 text-xs font-medium rounded-lg border border-[#D6D3D1] dark:border-[#333330] text-[#57534E] dark:text-[#A8A29E] hover:text-[#1C1917] dark:hover:text-[#F5F5F0]"
           >
@@ -501,10 +538,10 @@ export function SettingsView() {
             <div className="flex items-center gap-2">
               <button
                 type="button"
-                onClick={() => {
-                  clearAllWorkspaceData();
+                onClick={async () => {
+                  await clearAllWorkspaceData();
                   setConfirmClear(false);
-                  showNotice('All local records cleared.');
+                  showNotice('All financial records cleared from your private database.');
                 }}
                 className="px-3.5 py-2 text-xs font-medium rounded-lg bg-[#B91C1C] text-white"
               >
@@ -522,7 +559,7 @@ export function SettingsView() {
 
           <button
             type="button"
-            onClick={signOut}
+            onClick={() => void signOut()}
             className="ml-auto px-3.5 py-2 text-xs font-medium rounded-lg text-[#57534E] dark:text-[#A8A29E] hover:text-[#1C1917] dark:hover:text-[#F5F5F0] flex items-center gap-1.5"
           >
             <LogOut className="w-3.5 h-3.5" aria-hidden="true" />

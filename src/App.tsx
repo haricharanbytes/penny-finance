@@ -40,7 +40,7 @@ const NAV_ITEMS: { id: NavigationView; label: string; icon: React.ComponentType<
   { id: 'transactions', label: 'Transactions', icon: ArrowLeftRight },
   { id: 'budgets', label: 'Budgets', icon: PieChart },
   { id: 'analytics', label: 'Analytics', icon: BarChart3 },
-  { id: 'subscriptions', label: 'Bills & Subscriptions', icon: Repeat },
+  { id: 'subscriptions', label: 'Bills & Recurring', icon: Repeat },
   { id: 'goals', label: 'Goals & Savings', icon: Target },
   { id: 'journal', label: 'Activity Journal', icon: BookOpen },
   { id: 'calendar', label: 'Calendar', icon: Calendar },
@@ -49,7 +49,7 @@ const NAV_ITEMS: { id: NavigationView; label: string; icon: React.ComponentType<
 ];
 
 function WorkspaceShell() {
-  const { account, workspace, isLoading, updateSettings, signOut } = useFinance();
+  const { authStatus, workspace, isLoading, syncError, updateSettings, signOut } = useFinance();
   const [activeView, setActiveView] = useState<NavigationView>('dashboard');
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
 
@@ -61,12 +61,12 @@ function WorkspaceShell() {
   if (isLoading) {
     return (
       <div className="min-h-screen bg-[#F8F8F6] dark:bg-[#111110] flex items-center justify-center">
-        <div className="text-sm text-[#78716C] dark:text-[#A8A29E]">Loading workspace...</div>
+        <div className="text-sm text-[#78716C] dark:text-[#A8A29E]">Verifying session...</div>
       </div>
     );
   }
 
-  if (!account || !workspace) {
+  if (!authStatus?.authenticated || !workspace) {
     return <AuthView />;
   }
 
@@ -137,13 +137,13 @@ function WorkspaceShell() {
             <p className="text-xs font-semibold text-[#1C1917] dark:text-[#F5F5F0] truncate">
               {workspace.profile.name}
             </p>
-            <p className="text-[11px] text-[#78716C] dark:text-[#A8A29E] truncate">
-              {workspace.profile.email}
+            <p className="text-[11px] font-mono text-[#78716C] dark:text-[#A8A29E] truncate">
+              @{authStatus.username ?? 'owner'} · INR (₹)
             </p>
           </div>
           <button
             type="button"
-            onClick={signOut}
+            onClick={() => void signOut()}
             aria-label="Sign out"
             title="Sign out"
             className="p-2 rounded-lg text-[#78716C] hover:text-[#1C1917] dark:hover:text-[#F5F5F0] hover:bg-[#F5F5F4] dark:hover:bg-[#242420]"
@@ -248,6 +248,14 @@ function WorkspaceShell() {
 
         {/* Active View Viewport */}
         <main className="flex-1 w-full max-w-[1280px] mx-auto px-4 sm:px-8 py-6 sm:py-8">
+          {syncError && (
+            <div
+              role="alert"
+              className="mb-6 px-4 py-3 rounded-xl bg-[#FEF2F2] dark:bg-[#2B1717] border border-[#FECACA] dark:border-[#5C2626] text-xs text-[#B91C1C] dark:text-[#FCA5A5]"
+            >
+              {syncError}
+            </div>
+          )}
           <AnimatePresence mode="wait">
             <motion.div
               key={activeView}

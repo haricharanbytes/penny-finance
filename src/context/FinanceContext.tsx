@@ -1,44 +1,45 @@
-import React, { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
+import React, {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
 import type {
   AppSettings,
+  AuthStatusResponse,
   Budget,
   Category,
   JournalEntry,
   SavingsGoal,
-  StoredAccount,
   Subscription,
   Transaction,
   UserProfile,
   WorkspaceData,
 } from '../types/finance';
-import {
-  deleteAccountData,
-  getActiveAccount,
-  loadWorkspace,
-  registerAccount,
-  saveWorkspace,
-  setActiveSession,
-  signInAccount,
-  signInDemoAccount,
-} from '../utils/authStore';
-import { advanceDueDate, toIsoDate } from '../utils/finance';
-import { createEmptyWorkspace, createSeedWorkspace } from '../data/seedData';
+import { advanceDueDate, getTodayIstIso } from '../utils/finance';
 
 interface FinanceContextValue {
-  account: StoredAccount | null;
+  authStatus: AuthStatusResponse | null;
   workspace: WorkspaceData | null;
   isLoading: boolean;
-  signIn: (email: string, password: string) => Promise<{ ok: boolean; error?: string }>;
-  register: (params: {
-    name: string;
-    email: string;
-    password: string;
-    includeStarterData: boolean;
-  }) => Promise<{ ok: boolean; error?: string }>;
-  enterDemoMode: () => Promise<void>;
-  signOut: () => void;
+  syncError: string | null;
 
-  // CRUD actions
+  setupOwner: (params: {
+    username: string;
+    password: string;
+    displayName: string;
+  }) => Promise<{ ok: boolean; error?: string }>;
+  signIn: (username: string, password: string) => Promise<{ ok: boolean; error?: string }>;
+  signOut: () => Promise<void>;
+  changePassword: (
+    currentPassword: string,
+    newPassword: string
+  ) => Promise<{ ok: boolean; error?: string }>;
+
+  // CRUD actions (persisted to server database)
   addTransaction: (tx: Omit<Transaction, 'id' | 'createdAt'>) => void;
   updateTransaction: (id: string, patch: Partial<Omit<Transaction, 'id' | 'createdAt'>>) => void;
   deleteTransaction: (id: string) => void;
@@ -61,10 +62,10 @@ interface FinanceContextValue {
   deleteCategory: (id: string) => void;
 
   updateProfile: (patch: Partial<UserProfile>) => void;
-  updateSettings: (patch: Partial<AppSettings>) => void;
+  updateSettings: (patch: Partial<Omit<AppSettings, 'currency'>>) => void;
   importWorkspace: (data: WorkspaceData) => void;
-  resetToDemoData: () => void;
-  clearAllWorkspaceData: () => void;
+  resetToSampleData: () => Promise<void>;
+  clearAllWorkspaceData: () => Promise<void>;
 }
 
 const FinanceContext = createContext<FinanceContextValue | null>(null);
@@ -74,46 +75,74 @@ function makeId(prefix: string): string {
 }
 
 export function FinanceProvider({ children }: { children: React.ReactNode }) {
-  const [account, setAccount] = useState<StoredAccount | null>(null);
+  const [authStatus, setAuthStatus] = useState<AuthStatusResponse | null>(null);
   const [workspace, setWorkspace] = useState<WorkspaceData | null>(null);
   const [isLoading, setIsLoading] = useState(true);
+  const [syncError, setSyncError] = useState<string | null>(null);
+
+  // Kept strictly in React JS memory (never localStorage / sessionStorage)
+  const tokenRef = useRef<string | null>(null);
+  const saveChainRef = useRef<Promise<void>>(Promise.resolve());
+
+  const apiFetch = useCallback(async (url: string, init: RequestInit = {}) => {
+    const headers = new Headers(init.headers ?? {});
+    if (init.body && !headers.has('Content-Type')) {
+      headers.set('Content-Type', 'application/json');
+    }
+    if (init.method && init.method.toUpperCase() !== 'GET') {
+      headers.set('X-Requested-With', 'AlderApp');
+    }
+    if (tokenRef.current) {
+      headers.set('Authorization', `Bearer ${tokenRef.current}`);
+    }
+    return fetch(url, {
+      ...init,
+      headers,
+      credentials: 'same-origin',
+    });
+  }, []);
+
+  const fetchWorkspace = useCallback(async () => {
+    const res = await apiFetch('/api/workspace');
+    if (res.status === 401) {
+      tokenRef.current = null;
+      setWorkspace(null);
+      setAuthStatus((prev) => (prev ? { ...prev, authenticated: false } : prev));
+      return false;
+    }
+    if (!res.ok) {
+      throw new Error('Failed to load workspace data.');
+    }
+    const data = (await res.json()) as { workspace: WorkspaceData };
+    setWorkspace(data.workspace);
+    return true;
+  }, [apiFetch]);
 
   useEffect(() => {
     let active = true;
-    const init = async () => {
-      const params = new URLSearchParams(window.location.search);
-      const autostart = params.get('autostart') === '1';
-      const existing = getActiveAccount();
-
-      if (existing) {
-        const ws = loadWorkspace(existing);
-        if (active) {
-          setAccount(existing);
-          setWorkspace(ws);
-          setIsLoading(false);
+    const bootstrap = async () => {
+      try {
+        const res = await apiFetch('/api/auth/status');
+        if (!res.ok) throw new Error('Unable to reach server.');
+        const status = (await res.json()) as AuthStatusResponse;
+        if (!active) return;
+        setAuthStatus(status);
+        if (status.authenticated) {
+          await fetchWorkspace();
         }
-        return;
-      }
-
-      if (autostart) {
-        const { account: demoAcct, workspace: demoWs } = await signInDemoAccount();
+      } catch {
         if (active) {
-          setAccount(demoAcct);
-          setWorkspace(demoWs);
-          setIsLoading(false);
+          setSyncError('Unable to connect to the finance server.');
         }
-        return;
-      }
-
-      if (active) {
-        setIsLoading(false);
+      } finally {
+        if (active) setIsLoading(false);
       }
     };
-    init();
+    bootstrap();
     return () => {
       active = false;
     };
-  }, []);
+  }, [apiFetch, fetchWorkspace]);
 
   // Sync dark mode class on <html>
   useEffect(() => {
@@ -126,54 +155,145 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
     }
   }, [workspace?.settings.theme]);
 
+  const persistWorkspace = useCallback(
+    (next: WorkspaceData) => {
+      saveChainRef.current = saveChainRef.current
+        .then(async () => {
+          const res = await apiFetch('/api/workspace', {
+            method: 'PUT',
+            body: JSON.stringify({ workspace: next }),
+          });
+          if (res.status === 401) {
+            tokenRef.current = null;
+            setWorkspace(null);
+            setAuthStatus((prev) => (prev ? { ...prev, authenticated: false } : prev));
+            return;
+          }
+          if (!res.ok) {
+            setSyncError('Could not save your latest changes to the database.');
+          } else {
+            setSyncError(null);
+          }
+        })
+        .catch(() => {
+          setSyncError('Network error while saving changes.');
+        });
+    },
+    [apiFetch]
+  );
+
   const mutateWorkspace = useCallback(
     (updater: (prev: WorkspaceData) => WorkspaceData) => {
       setWorkspace((prev) => {
-        if (!prev || !account) return prev;
+        if (!prev) return prev;
         const next = updater(prev);
-        saveWorkspace(account.id, next);
+        persistWorkspace(next);
         return next;
       });
     },
-    [account]
+    [persistWorkspace]
   );
 
-  const signIn = useCallback(async (email: string, password: string) => {
-    const res = await signInAccount(email, password);
-    if (!res.ok) return { ok: false, error: res.error };
-    setAccount(res.account);
-    setWorkspace(res.workspace);
-    return { ok: true };
-  }, []);
-
-  const register = useCallback(
-    async (params: {
-      name: string;
-      email: string;
-      password: string;
-      includeStarterData: boolean;
-    }) => {
-      const res = await registerAccount(params);
-      if (!res.ok) return { ok: false, error: res.error };
-      setAccount(res.account);
-      setWorkspace(res.workspace);
-      return { ok: true };
+  const setupOwner = useCallback(
+    async (params: { username: string; password: string; displayName: string }) => {
+      try {
+        const res = await apiFetch('/api/auth/setup', {
+          method: 'POST',
+          body: JSON.stringify(params),
+        });
+        const data = (await res.json()) as {
+          authenticated?: boolean;
+          username?: string;
+          token?: string;
+          error?: string;
+        };
+        if (!res.ok || !data.authenticated) {
+          return { ok: false, error: data.error ?? 'Setup failed.' };
+        }
+        tokenRef.current = data.token ?? null;
+        setAuthStatus({
+          authenticated: true,
+          needsSetup: false,
+          usesEnvCredentials: false,
+          username: data.username,
+        });
+        await fetchWorkspace();
+        return { ok: true };
+      } catch {
+        return { ok: false, error: 'Unable to complete setup.' };
+      }
     },
-    []
+    [apiFetch, fetchWorkspace]
   );
 
-  const enterDemoMode = useCallback(async () => {
-    const { account: demoAcct, workspace: demoWs } = await signInDemoAccount();
-    setAccount(demoAcct);
-    setWorkspace(demoWs);
-  }, []);
+  const signIn = useCallback(
+    async (username: string, password: string) => {
+      try {
+        const res = await apiFetch('/api/auth/login', {
+          method: 'POST',
+          body: JSON.stringify({ username, password }),
+        });
+        const data = (await res.json()) as {
+          authenticated?: boolean;
+          username?: string;
+          token?: string;
+          error?: string;
+        };
+        if (!res.ok || !data.authenticated) {
+          return { ok: false, error: data.error ?? 'Invalid username or password.' };
+        }
+        tokenRef.current = data.token ?? null;
+        setAuthStatus((prev) => ({
+          authenticated: true,
+          needsSetup: false,
+          usesEnvCredentials: prev?.usesEnvCredentials ?? false,
+          username: data.username,
+        }));
+        await fetchWorkspace();
+        return { ok: true };
+      } catch {
+        return { ok: false, error: 'Unable to reach authentication server.' };
+      }
+    },
+    [apiFetch, fetchWorkspace]
+  );
 
-  const signOut = useCallback(() => {
-    setActiveSession(null);
-    setAccount(null);
-    setWorkspace(null);
-    document.documentElement.classList.remove('dark');
-  }, []);
+  const signOut = useCallback(async () => {
+    try {
+      await apiFetch('/api/auth/logout', { method: 'POST' });
+    } catch {
+      // Ignore network errors during sign-out cleanup
+    } finally {
+      tokenRef.current = null;
+      setWorkspace(null);
+      setAuthStatus((prev) =>
+        prev ? { ...prev, authenticated: false, username: undefined } : prev
+      );
+      document.documentElement.classList.remove('dark');
+    }
+  }, [apiFetch]);
+
+  const changePassword = useCallback(
+    async (currentPassword: string, newPassword: string) => {
+      try {
+        const res = await apiFetch('/api/auth/password', {
+          method: 'POST',
+          body: JSON.stringify({ currentPassword, newPassword }),
+        });
+        const data = (await res.json()) as { ok?: boolean; token?: string; error?: string };
+        if (!res.ok || !data.ok) {
+          return { ok: false, error: data.error ?? 'Could not update password.' };
+        }
+        if (data.token) {
+          tokenRef.current = data.token;
+        }
+        return { ok: true };
+      } catch {
+        return { ok: false, error: 'Unable to update password.' };
+      }
+    },
+    [apiFetch]
+  );
 
   const addTransaction = useCallback(
     (tx: Omit<Transaction, 'id' | 'createdAt'>) => {
@@ -293,11 +413,11 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
           amount: sub.amount,
           type: 'expense',
           categoryId: sub.categoryId,
-          date: toIsoDate(new Date()),
+          date: getTodayIstIso(),
           notes: `Recurring bill payment (${sub.frequency})`,
           tags: ['bill', 'recurring'],
           recurrence: sub.frequency,
-          paymentMethod: sub.autoPay ? 'Auto-Pay' : 'Manual Payment',
+          paymentMethod: sub.autoPay ? 'Bank Transfer' : 'UPI',
           createdAt: new Date().toISOString(),
         };
         return {
@@ -347,7 +467,9 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
         const goal = prev.goals.find((g) => g.id === id);
         if (!goal) return prev;
         const nextGoals = prev.goals.map((g) =>
-          g.id === id ? { ...g, currentAmount: Math.round((g.currentAmount + amount) * 100) / 100 } : g
+          g.id === id
+            ? { ...g, currentAmount: Math.round((g.currentAmount + amount) * 100) / 100 }
+            : g
         );
         if (!logTransaction) {
           return { ...prev, goals: nextGoals };
@@ -358,7 +480,7 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
           amount,
           type: 'expense',
           categoryId: 'cat-other-exp',
-          date: toIsoDate(new Date()),
+          date: getTodayIstIso(),
           notes: `Contribution toward ${goal.name}`,
           tags: ['savings', 'goal'],
           recurrence: 'none',
@@ -450,10 +572,10 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
   );
 
   const updateSettings = useCallback(
-    (patch: Partial<AppSettings>) => {
+    (patch: Partial<Omit<AppSettings, 'currency'>>) => {
       mutateWorkspace((prev) => ({
         ...prev,
-        settings: { ...prev.settings, ...patch },
+        settings: { ...prev.settings, ...patch, currency: 'INR' },
       }));
     },
     [mutateWorkspace]
@@ -461,35 +583,40 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
 
   const importWorkspace = useCallback(
     (data: WorkspaceData) => {
-      mutateWorkspace(() => data);
+      mutateWorkspace(() => ({
+        ...data,
+        settings: { ...data.settings, currency: 'INR' },
+      }));
     },
     [mutateWorkspace]
   );
 
-  const resetToDemoData = useCallback(() => {
-    if (!account) return;
-    const seeded = createSeedWorkspace(account.name, account.email);
-    saveWorkspace(account.id, seeded);
-    setWorkspace(seeded);
-  }, [account]);
+  const resetToSampleData = useCallback(async () => {
+    const res = await apiFetch('/api/workspace/reset-sample', { method: 'POST' });
+    if (res.ok) {
+      const data = (await res.json()) as { workspace: WorkspaceData };
+      setWorkspace(data.workspace);
+    }
+  }, [apiFetch]);
 
-  const clearAllWorkspaceData = useCallback(() => {
-    if (!account) return;
-    deleteAccountData(account.id);
-    const fresh = createEmptyWorkspace(account.name, account.email);
-    saveWorkspace(account.id, fresh);
-    setWorkspace(fresh);
-  }, [account]);
+  const clearAllWorkspaceData = useCallback(async () => {
+    const res = await apiFetch('/api/workspace/clear', { method: 'POST' });
+    if (res.ok) {
+      const data = (await res.json()) as { workspace: WorkspaceData };
+      setWorkspace(data.workspace);
+    }
+  }, [apiFetch]);
 
   const value = useMemo<FinanceContextValue>(
     () => ({
-      account,
+      authStatus,
       workspace,
       isLoading,
+      syncError,
+      setupOwner,
       signIn,
-      register,
-      enterDemoMode,
       signOut,
+      changePassword,
       addTransaction,
       updateTransaction,
       deleteTransaction,
@@ -508,17 +635,18 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
       updateProfile,
       updateSettings,
       importWorkspace,
-      resetToDemoData,
+      resetToSampleData,
       clearAllWorkspaceData,
     }),
     [
-      account,
+      authStatus,
       workspace,
       isLoading,
+      syncError,
+      setupOwner,
       signIn,
-      register,
-      enterDemoMode,
       signOut,
+      changePassword,
       addTransaction,
       updateTransaction,
       deleteTransaction,
@@ -537,7 +665,7 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
       updateProfile,
       updateSettings,
       importWorkspace,
-      resetToDemoData,
+      resetToSampleData,
       clearAllWorkspaceData,
     ]
   );

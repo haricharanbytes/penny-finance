@@ -2,9 +2,26 @@ export type TransactionType = 'expense' | 'income';
 
 export type RecurrenceFrequency = 'none' | 'weekly' | 'biweekly' | 'monthly' | 'yearly';
 
-export type TimeframeFilter = 'daily' | 'weekly' | 'monthly' | 'yearly';
+export type TimeframeFilter = 'daily' | 'weekly' | 'monthly' | 'fy';
 
-export type CurrencyCode = 'USD' | 'EUR' | 'GBP' | 'INR' | 'JPY' | 'CAD' | 'AUD';
+export type CurrencyCode = 'INR';
+
+export type PaymentMethod =
+  | 'UPI'
+  | 'Cash'
+  | 'Bank Transfer'
+  | 'Debit Card'
+  | 'Credit Card'
+  | 'Net Banking';
+
+export const INDIAN_PAYMENT_METHODS: PaymentMethod[] = [
+  'UPI',
+  'Cash',
+  'Bank Transfer',
+  'Debit Card',
+  'Credit Card',
+  'Net Banking',
+];
 
 export type NavigationView =
   | 'dashboard'
@@ -32,11 +49,11 @@ export interface Transaction {
   amount: number;
   type: TransactionType;
   categoryId: string;
-  date: string; // YYYY-MM-DD
+  date: string; // YYYY-MM-DD (IST)
   notes: string;
   tags: string[];
   recurrence: RecurrenceFrequency;
-  paymentMethod: string;
+  paymentMethod: PaymentMethod | string;
   createdAt: string;
 }
 
@@ -53,7 +70,7 @@ export interface Subscription {
   amount: number;
   categoryId: string;
   frequency: Exclude<RecurrenceFrequency, 'none'>;
-  nextDueDate: string; // YYYY-MM-DD
+  nextDueDate: string; // YYYY-MM-DD (IST)
   reminderDays: number;
   autoPay: boolean;
   status: 'active' | 'paused';
@@ -65,14 +82,14 @@ export interface SavingsGoal {
   name: string;
   targetAmount: number;
   currentAmount: number;
-  deadline: string; // YYYY-MM-DD
+  deadline: string; // YYYY-MM-DD (IST)
   category: string;
   notes: string;
 }
 
 export interface JournalEntry {
   id: string;
-  date: string; // YYYY-MM-DD
+  date: string; // YYYY-MM-DD (IST)
   title: string;
   content: string;
   category: 'purchase' | 'milestone' | 'reflection' | 'activity';
@@ -89,10 +106,9 @@ export interface UserProfile {
 }
 
 export interface AppSettings {
-  currency: CurrencyCode;
+  currency: 'INR';
   theme: 'light' | 'dark';
   hideBalances: boolean;
-  autoLockMinutes: number;
   startOfWeek: 'sunday' | 'monday';
 }
 
@@ -107,14 +123,11 @@ export interface WorkspaceData {
   journal: JournalEntry[];
 }
 
-export interface StoredAccount {
-  id: string;
-  email: string;
-  name: string;
-  salt: string;
-  passwordHash: string;
-  isDemo?: boolean;
-  createdAt: string;
+export interface AuthStatusResponse {
+  authenticated: boolean;
+  needsSetup: boolean;
+  usesEnvCredentials: boolean;
+  username?: string;
 }
 
 export interface FinancialInsight {
@@ -145,4 +158,5 @@ export interface DashboardMetrics {
   incomeDeltaPct: number | null;
   expenseDeltaPct: number | null;
   transactionCount: number;
+  fyLabel: string;
 }

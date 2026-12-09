@@ -1,20 +1,24 @@
 import { jsPDF } from 'jspdf';
 import autoTable from 'jspdf-autotable';
-import type { Category, CurrencyCode, SavingsGoal, Transaction } from '../types/finance';
-import { computeCategoryBreakdown, formatCurrency, formatShortDate } from './finance';
+import type { Category, SavingsGoal, Transaction } from '../types/finance';
+import {
+  computeCategoryBreakdown,
+  formatCurrencyAscii,
+  formatIndianDate,
+  getTodayIstIso,
+} from './finance';
 
 export interface PdfReportParams {
   title: string;
   periodLabel: string;
   userName: string;
-  currency: CurrencyCode;
   transactions: Transaction[];
   categories: Category[];
   goals: SavingsGoal[];
 }
 
 export function downloadFinancialPdfReport(params: PdfReportParams): void {
-  const { title, periodLabel, userName, currency, transactions, categories, goals } = params;
+  const { title, periodLabel, userName, transactions, categories, goals } = params;
   const doc = new jsPDF({ orientation: 'portrait', unit: 'pt', format: 'a4' });
 
   const income = transactions
@@ -30,13 +34,13 @@ export function downloadFinancialPdfReport(params: PdfReportParams): void {
   doc.setFont('helvetica', 'bold');
   doc.setFontSize(20);
   doc.setTextColor(28, 25, 23);
-  doc.text('Alder Financial Statement', 40, 52);
+  doc.text('Alder Personal Financial Statement (INR)', 40, 52);
 
   doc.setFont('helvetica', 'normal');
   doc.setFontSize(10);
   doc.setTextColor(120, 113, 108);
-  doc.text(`${title}  ·  ${periodLabel}  ·  Prepared for ${userName}`, 40, 70);
-  doc.text(`Generated ${new Date().toLocaleDateString('en-US', { dateStyle: 'medium' })}`, 40, 84);
+  doc.text(`${title}  |  ${periodLabel}  |  ${userName}`, 40, 70);
+  doc.text(`Generated ${formatIndianDate(getTodayIstIso())} (IST)`, 40, 84);
 
   doc.setDrawColor(231, 229, 224);
   doc.line(40, 98, 555, 98);
@@ -44,23 +48,24 @@ export function downloadFinancialPdfReport(params: PdfReportParams): void {
   // Executive Summary Table
   autoTable(doc, {
     startY: 112,
-    head: [['Total Income', 'Total Expenses', 'Net Savings', 'Savings Rate', 'Transactions']],
+    head: [['Total Income', 'Total Expenses', 'Net Savings', 'Savings Rate', 'Entries']],
     body: [[
-      formatCurrency(income, currency),
-      formatCurrency(expenses, currency),
-      formatCurrency(netSavings, currency),
+      formatCurrencyAscii(income),
+      formatCurrencyAscii(expenses),
+      formatCurrencyAscii(netSavings),
       `${savingsRate}%`,
       String(transactions.length),
     ]],
     theme: 'grid',
     headStyles: { fillColor: [28, 25, 23], textColor: [255, 255, 255], fontSize: 9, fontStyle: 'bold' },
-    bodyStyles: { fontSize: 10, textColor: [28, 25, 23] },
+    bodyStyles: { fontSize: 9.5, textColor: [28, 25, 23] },
     margin: { left: 40, right: 40 },
   });
 
   // Category Breakdown
   const breakdown = computeCategoryBreakdown(transactions, categories, 'expense');
-  const afterSummaryY = (doc as unknown as { lastAutoTable?: { finalY: number } }).lastAutoTable?.finalY ?? 180;
+  const afterSummaryY =
+    (doc as unknown as { lastAutoTable?: { finalY: number } }).lastAutoTable?.finalY ?? 180;
 
   doc.setFont('helvetica', 'bold');
   doc.setFontSize(12);
@@ -69,14 +74,14 @@ export function downloadFinancialPdfReport(params: PdfReportParams): void {
 
   autoTable(doc, {
     startY: afterSummaryY + 38,
-    head: [['Category', 'Transactions', 'Total Spent', 'Share of Spend']],
+    head: [['Category', 'Transactions', 'Total Spent (INR)', 'Share']],
     body:
       breakdown.length > 0
         ? breakdown.map((row) => [
             row.name,
             String(row.count),
-            formatCurrency(row.amount, currency),
-            `${row.share}%`,
+            formatCurrencyAscii(row.amount),
+            `${row.share === 0 && row.amount > 0 ? '<1' : row.share}%`,
           ])
         : [['No expenses recorded for this period', '-', '-', '-']],
     theme: 'striped',
@@ -86,7 +91,8 @@ export function downloadFinancialPdfReport(params: PdfReportParams): void {
   });
 
   // Goals Snapshot
-  const afterBreakdownY = (doc as unknown as { lastAutoTable?: { finalY: number } }).lastAutoTable?.finalY ?? 300;
+  const afterBreakdownY =
+    (doc as unknown as { lastAutoTable?: { finalY: number } }).lastAutoTable?.finalY ?? 300;
   if (goals.length > 0) {
     doc.setFont('helvetica', 'bold');
     doc.setFontSize(12);
@@ -95,13 +101,13 @@ export function downloadFinancialPdfReport(params: PdfReportParams): void {
 
     autoTable(doc, {
       startY: afterBreakdownY + 38,
-      head: [['Goal', 'Saved', 'Target', 'Progress', 'Target Date']],
+      head: [['Goal', 'Saved (INR)', 'Target (INR)', 'Progress', 'Target Date']],
       body: goals.map((g) => [
         g.name,
-        formatCurrency(g.currentAmount, currency),
-        formatCurrency(g.targetAmount, currency),
+        formatCurrencyAscii(g.currentAmount),
+        formatCurrencyAscii(g.targetAmount),
         `${Math.min(100, Math.round((g.currentAmount / Math.max(1, g.targetAmount)) * 100))}%`,
-        formatShortDate(g.deadline),
+        formatIndianDate(g.deadline),
       ]),
       theme: 'striped',
       headStyles: { fillColor: [68, 64, 60], textColor: [255, 255, 255], fontSize: 9 },
@@ -111,7 +117,8 @@ export function downloadFinancialPdfReport(params: PdfReportParams): void {
   }
 
   // Transaction Ledger
-  const afterGoalsY = (doc as unknown as { lastAutoTable?: { finalY: number } }).lastAutoTable?.finalY ?? 420;
+  const afterGoalsY =
+    (doc as unknown as { lastAutoTable?: { finalY: number } }).lastAutoTable?.finalY ?? 420;
   doc.setFont('helvetica', 'bold');
   doc.setFontSize(12);
   doc.setTextColor(28, 25, 23);
@@ -120,27 +127,32 @@ export function downloadFinancialPdfReport(params: PdfReportParams): void {
   const sorted = [...transactions].sort((a, b) => b.date.localeCompare(a.date));
   autoTable(doc, {
     startY: afterGoalsY + 38,
-    head: [['Date', 'Description', 'Category', 'Type', 'Amount']],
+    head: [['Date (DD/MM/YYYY)', 'Description', 'Category', 'Mode', 'Amount (INR)']],
     body:
       sorted.length > 0
         ? sorted.map((tx) => {
             const cat = categories.find((c) => c.id === tx.categoryId)?.name ?? 'Other';
             const prefix = tx.type === 'income' ? '+' : '-';
             return [
-              tx.date,
+              formatIndianDate(tx.date),
               tx.title,
               cat,
-              tx.type === 'income' ? 'Income' : 'Expense',
-              `${prefix}${formatCurrency(tx.amount, currency)}`,
+              tx.paymentMethod,
+              `${prefix}${formatCurrencyAscii(tx.amount)}`,
             ];
           })
         : [['-', 'No transactions in selected period', '-', '-', '-']],
     theme: 'plain',
-    headStyles: { fillColor: [245, 245, 244], textColor: [28, 25, 23], fontSize: 8.5, fontStyle: 'bold' },
+    headStyles: {
+      fillColor: [245, 245, 244],
+      textColor: [28, 25, 23],
+      fontSize: 8.5,
+      fontStyle: 'bold',
+    },
     bodyStyles: { fontSize: 8.5, textColor: [41, 37, 36] },
     margin: { left: 40, right: 40 },
   });
 
   const safeFile = periodLabel.toLowerCase().replace(/[^a-z0-9]+/g, '-');
-  doc.save(`alder-report-${safeFile}.pdf`);
+  doc.save(`alder-statement-${safeFile}.pdf`);
 }

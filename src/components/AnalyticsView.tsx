@@ -15,21 +15,31 @@ import { AlertTriangle, CheckCircle2, Info } from 'lucide-react';
 import { useFinance } from '../context/FinanceContext';
 import {
   computeCategoryBreakdown,
+  computeFinancialYearSeries,
   computeMonthlySeries,
   formatCurrency,
   generateFinancialInsights,
+  getIndianFinancialYear,
+  getIstReferenceDate,
+  getTodayIstIso,
 } from '../utils/finance';
+
+type AnalyticsWindow = '6m' | 'fy' | '12m';
 
 export function AnalyticsView() {
   const { workspace } = useFinance();
-  const [monthsRange, setMonthsRange] = useState<6 | 12>(6);
+  const [windowMode, setWindowMode] = useState<AnalyticsWindow>('6m');
 
-  const today = useMemo(() => new Date(), []);
+  const today = useMemo(() => getIstReferenceDate(), []);
+  const currentFy = useMemo(() => getIndianFinancialYear(getTodayIstIso()), []);
 
   const monthlySeries = useMemo(() => {
     if (!workspace) return [];
-    return computeMonthlySeries(workspace.transactions, monthsRange, today);
-  }, [workspace, monthsRange, today]);
+    if (windowMode === 'fy') {
+      return computeFinancialYearSeries(workspace.transactions, currentFy.startYear);
+    }
+    return computeMonthlySeries(workspace.transactions, windowMode === '12m' ? 12 : 6, today);
+  }, [workspace, windowMode, today, currentFy.startYear]);
 
   const expenseBreakdown = useMemo(() => {
     if (!workspace) return [];
@@ -59,9 +69,17 @@ export function AnalyticsView() {
 
   const totalIncome = monthlySeries.reduce((s, m) => s + m.income, 0);
   const totalExpenses = monthlySeries.reduce((s, m) => s + m.expenses, 0);
-  const avgMonthlySpend = monthsRange > 0 ? totalExpenses / monthsRange : 0;
+  const activeMonths = monthlySeries.filter((m) => m.income > 0 || m.expenses > 0).length || 1;
+  const avgMonthlySpend = totalExpenses / activeMonths;
   const avgSavingsRate =
     totalIncome > 0 ? Math.round(((totalIncome - totalExpenses) / totalIncome) * 100) : 0;
+
+  const windowLabel =
+    windowMode === 'fy'
+      ? currentFy.label
+      : windowMode === '12m'
+      ? '12-Month'
+      : '6-Month';
 
   return (
     <div className="space-y-6">
@@ -71,7 +89,7 @@ export function AnalyticsView() {
             Analytics & Spending Habits
           </h2>
           <p className="text-sm text-[#78716C] dark:text-[#A8A29E] mt-1">
-            Compare monthly income against spending, track category concentration, and review insights.
+            Compare monthly income against spending across rolling periods or Indian Financial Year (Apr–Mar).
           </p>
         </div>
 
@@ -80,19 +98,23 @@ export function AnalyticsView() {
           aria-label="Analytics range"
           className="inline-flex p-1 rounded-lg bg-[#ECEAE4] dark:bg-[#1F1F1C] self-start sm:self-auto"
         >
-          {([6, 12] as const).map((m) => (
+          {([
+            { id: '6m', label: 'Last 6 Months' },
+            { id: 'fy', label: currentFy.label },
+            { id: '12m', label: 'Last 12 Months' },
+          ] as const).map((opt) => (
             <button
-              key={m}
+              key={opt.id}
               type="button"
-              onClick={() => setMonthsRange(m)}
-              aria-pressed={monthsRange === m}
+              onClick={() => setWindowMode(opt.id)}
+              aria-pressed={windowMode === opt.id}
               className={`px-3.5 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
-                monthsRange === m
+                windowMode === opt.id
                   ? 'bg-white dark:bg-[#2E2E2A] text-[#1C1917] dark:text-[#F5F5F0] shadow-xs'
                   : 'text-[#57534E] dark:text-[#A8A29E]'
               }`}
             >
-              Last {m} Months
+              {opt.label}
             </button>
           ))}
         </div>
@@ -101,13 +123,13 @@ export function AnalyticsView() {
       {/* Summary Metrics */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
         <div className="p-5 rounded-xl bg-white dark:bg-[#1A1A18] border border-[#E7E5E0] dark:border-[#2A2A27]">
-          <p className="text-xs text-[#78716C] dark:text-[#A8A29E]">{monthsRange}-Month Income</p>
+          <p className="text-xs text-[#78716C] dark:text-[#A8A29E]">{windowLabel} Income</p>
           <p className="mt-1.5 font-mono text-xl font-semibold tabular-nums text-[#15803D] dark:text-[#4ADE80]">
             {formatCurrency(totalIncome, currency, hideBalances)}
           </p>
         </div>
         <div className="p-5 rounded-xl bg-white dark:bg-[#1A1A18] border border-[#E7E5E0] dark:border-[#2A2A27]">
-          <p className="text-xs text-[#78716C] dark:text-[#A8A29E]">{monthsRange}-Month Expenses</p>
+          <p className="text-xs text-[#78716C] dark:text-[#A8A29E]">{windowLabel} Expenses</p>
           <p className="mt-1.5 font-mono text-xl font-semibold tabular-nums text-[#1C1917] dark:text-[#F5F5F0]">
             {formatCurrency(totalExpenses, currency, hideBalances)}
           </p>
@@ -134,7 +156,9 @@ export function AnalyticsView() {
               Income vs Expenses Comparison
             </h3>
             <p className="text-xs text-[#78716C] dark:text-[#A8A29E] mt-0.5">
-              Monthly totals over the last {monthsRange} months
+              {windowMode === 'fy'
+                ? `April to March monthly totals · ${currentFy.label}`
+                : `Monthly totals · ${windowLabel}`}
             </p>
           </div>
           <div className="flex items-center gap-4 text-xs text-[#57534E] dark:text-[#A8A29E]">
