@@ -1,53 +1,54 @@
 import React, { useMemo, useState } from 'react';
 import {
-  Area,
-  AreaChart,
+  Bar,
+  BarChart,
   CartesianGrid,
   ResponsiveContainer,
   Tooltip,
   XAxis,
   YAxis,
 } from 'recharts';
-import { ArrowRight, ArrowUpRight, ArrowDownRight, AlertTriangle, CheckCircle2, Info } from 'lucide-react';
-import type { NavigationView, TimeframeFilter } from '../types/finance';
+import {
+  AlertTriangle,
+  ArrowRight,
+  CheckCircle2,
+  Pencil,
+  Trash2,
+} from 'lucide-react';
+import type { NavigationView, TimeframeFilter, Transaction } from '../types/finance';
 import { useFinance } from '../context/FinanceContext';
 import {
-  computeCategoryBreakdown,
-  computeDashboardMetrics,
-  computeMonthlySeries,
-  daysBetween,
-  evaluateBudgets,
-  filterTransactionsByTimeframe,
   formatCurrency,
   formatIndianDate,
-  generateFinancialInsights,
+  formatMonthYearIst,
   getIndianFinancialYear,
   getIstReferenceDate,
   getTodayIstIso,
 } from '../utils/finance';
-import { computeLoanDashboardSummary, getLoanFlowLabel } from '../utils/loans';
-import { computeMonthlyOverview, isRecurringRecordedForMonth } from '../utils/monthly';
+import { getLoanFlowLabel } from '../utils/loans';
+import { computeUnifiedDashboard, isSavingsTransferTransaction } from '../utils/sync';
 import { FundsCorrectionModal } from './LoanModals';
 
 interface DashboardViewProps {
   onNavigate: (view: NavigationView) => void;
   onAddTransaction: () => void;
   onAddIncome?: () => void;
+  onEditTransaction?: (tx: Transaction) => void;
 }
 
 export function DashboardView({
   onNavigate,
   onAddTransaction,
   onAddIncome,
+  onEditTransaction,
 }: DashboardViewProps) {
-  const { workspace } = useFinance();
+  const { workspace, deleteTransaction } = useFinance();
   const [timeframe, setTimeframe] = useState<TimeframeFilter>('monthly');
   const [fundsModalOpen, setFundsModalOpen] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
 
   const today = useMemo(() => getIstReferenceDate(), []);
   const todayIso = useMemo(() => getTodayIstIso(), []);
-  const monthKey = todayIso.slice(0, 7);
   const currentFy = useMemo(() => getIndianFinancialYear(todayIso), [todayIso]);
 
   const timeframes: { value: TimeframeFilter; label: string }[] = useMemo(
@@ -60,86 +61,53 @@ export function DashboardView({
     [currentFy.label]
   );
 
-  const metrics = useMemo(() => {
+  const dashboard = useMemo(() => {
     if (!workspace) return null;
-    return computeDashboardMetrics(workspace.transactions, timeframe, today);
+    return computeUnifiedDashboard(workspace, timeframe, today);
   }, [workspace, timeframe, today]);
 
-  const monthlySeries = useMemo(() => {
-    if (!workspace) return [];
-    return computeMonthlySeries(workspace.transactions, 6, today);
-  }, [workspace, today]);
-
-  const periodTx = useMemo(() => {
-    if (!workspace) return [];
-    return filterTransactionsByTimeframe(workspace.transactions, timeframe, today).sort((a, b) =>
-      b.date.localeCompare(a.date)
-    );
-  }, [workspace, timeframe, today]);
-
-  const categoryBreakdown = useMemo(() => {
-    if (!workspace) return [];
-    return computeCategoryBreakdown(periodTx, workspace.categories, 'expense').slice(0, 5);
-  }, [workspace, periodTx]);
-
-  const budgetAlerts = useMemo(() => {
-    if (!workspace) return [];
-    return evaluateBudgets(workspace.budgets, workspace.transactions, workspace.categories, monthKey).filter(
-      (b) => b.status !== 'ok'
-    );
-  }, [workspace, monthKey]);
-
-  const insights = useMemo(() => {
-    if (!workspace) return [];
-    return generateFinancialInsights(workspace, today);
-  }, [workspace, today]);
-
-  const upcomingBills = useMemo(() => {
-    if (!workspace) return [];
-    return workspace.subscriptions
-      .filter((s) => s.status === 'active')
-      .map((s) => ({ ...s, daysUntil: daysBetween(todayIso, s.nextDueDate) }))
-      .filter((s) => s.daysUntil >= -3 && s.daysUntil <= 30)
-      .sort((a, b) => a.daysUntil - b.daysUntil)
-      .slice(0, 4);
-  }, [workspace, todayIso]);
-
-  const loanSummary = useMemo(() => {
-    if (!workspace) return null;
-    return computeLoanDashboardSummary(workspace.loans ?? [], todayIso);
-  }, [workspace, todayIso]);
-
-  const monthlyOverview = useMemo(() => {
-    if (!workspace) return null;
-    return computeMonthlyOverview(workspace, monthKey, today);
-  }, [workspace, monthKey, today]);
-
-  if (!workspace || !metrics || !monthlyOverview) return null;
+  if (!workspace || !dashboard) return null;
 
   const { currency, hideBalances, theme } = workspace.settings;
   const isDark = theme === 'dark';
   const gridColor = isDark ? '#2A2A27' : '#ECEAE4';
   const axisColor = isDark ? '#A8A29E' : '#78716C';
   const activeTimeframeLabel = timeframes.find((t) => t.value === timeframe)?.label ?? 'Monthly';
+  const currentMonthLabel = formatMonthYearIst(dashboard.monthKey);
 
-  const recentTx = [...workspace.transactions]
-    .sort((a, b) => b.date.localeCompare(a.date))
-    .slice(0, 6);
-  const hasCashFlowData = monthlySeries.some((m) => m.income > 0 || m.expenses > 0);
+  const {
+    kpis,
+    timeframeMetrics,
+    monthlySeries,
+    categoryBreakdown,
+    recentTransactions,
+    upcomingObligations,
+    budgetProgress,
+    savingsProgress,
+    monthlySummary,
+  } = dashboard;
+
+  const hasChartData = monthlySeries.some((m) => m.income > 0 || m.expenses > 0);
   const isFreshAccount = workspace.transactions.length === 0;
+  const budgetAlerts = budgetProgress.evaluations.filter((b) => b.status !== 'ok');
 
   const showNotice = (msg: string) => {
     setNotice(msg);
     window.setTimeout(() => setNotice(null), 4000);
   };
 
+  const handleDeleteRecent = (tx: Transaction) => {
+    deleteTransaction(tx.id);
+    showNotice(`Deleted "${tx.title}" and recalculated all balances.`);
+  };
+
   return (
     <div className="space-y-8">
-      {/* Greeting & Timeframe Segmented Control */}
+      {/* Header & Timeframe Segmented Control */}
       <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4">
         <div>
           <h2 className="text-2xl font-semibold tracking-tight text-[#1C1917] dark:text-[#F5F5F0]">
-            Financial Overview
+            Financial Control Panel
           </h2>
           <p className="text-sm text-[#78716C] dark:text-[#A8A29E] mt-1 font-mono tabular-nums">
             {workspace.profile.name} · {formatIndianDate(todayIso)} (IST) · {currentFy.label}
@@ -169,16 +137,19 @@ export function DashboardView({
         </div>
       </div>
 
-      {/* Budget Alert Strip (only if thresholds crossed) */}
+      {/* Live Budget Alert Strip (only shown when thresholds crossed) */}
       {budgetAlerts.length > 0 && (
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 px-4 py-3 rounded-xl bg-[#FFFBEB] dark:bg-[#261F12] border border-[#FDE68A] dark:border-[#57421B]">
+        <div
+          role="status"
+          className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 px-4 py-3 rounded-xl bg-[#FFFBEB] dark:bg-[#261F12] border border-[#FDE68A] dark:border-[#57421B]"
+        >
           <div className="flex items-center gap-2.5 text-sm text-[#92400E] dark:text-[#FCD34D]">
             <AlertTriangle className="w-4 h-4 shrink-0" aria-hidden="true" />
             <span>
-              <strong>{budgetAlerts.length} budget alert{budgetAlerts.length > 1 ? 's' : ''}:</strong>{' '}
-              {budgetAlerts
-                .map((b) => `${b.categoryName} (${b.percentUsed}%)`)
-                .join(' · ')}
+              <strong>
+                {budgetAlerts.length} budget alert{budgetAlerts.length > 1 ? 's' : ''}:
+              </strong>{' '}
+              {budgetAlerts.map((b) => `${b.categoryName} (${b.percentUsed}%)`).join(' · ')}
             </span>
           </div>
           <button
@@ -201,12 +172,16 @@ export function DashboardView({
         </div>
       )}
 
-      {/* 4-Column KPI Strip */}
-      <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4" data-testid="kpi-strip">
+      {/* 8-Metric Real-Time Financial KPI Grid (2 rows × 4 columns) */}
+      <div
+        className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4"
+        data-testid="kpi-strip"
+      >
+        {/* 1. Available Balance */}
         <div className="p-5 rounded-xl bg-white dark:bg-[#1A1A18] border border-[#E7E5E0] dark:border-[#2A2A27]">
           <div className="flex items-center justify-between gap-2">
             <p className="text-xs font-medium text-[#78716C] dark:text-[#A8A29E]">
-              Total Available Balance
+              Available Balance
             </p>
             <button
               type="button"
@@ -218,140 +193,237 @@ export function DashboardView({
           </div>
           <p
             data-testid="kpi-balance"
-            className="mt-2 font-mono text-2xl font-semibold tabular-nums tracking-tight text-[#1C1917] dark:text-[#F5F5F0]"
-          >
-            {formatCurrency(metrics.totalBalance, currency, hideBalances)}
-          </p>
-          <p className="mt-2 text-xs text-[#78716C] dark:text-[#A8A29E]">
-            {isFreshAccount ? 'Enter opening balance or salary' : 'Synced ledger + loan cashflows'}
-          </p>
-        </div>
-
-        <div className="p-5 rounded-xl bg-white dark:bg-[#1A1A18] border border-[#E7E5E0] dark:border-[#2A2A27]">
-          <div className="flex items-center justify-between gap-2">
-            <p className="text-xs font-medium text-[#78716C] dark:text-[#A8A29E]">
-              {timeframe === 'monthly' ? 'Salary Received This Month' : `${activeTimeframeLabel} Income`}
-            </p>
-            {timeframe === 'monthly' && (
-              <button
-                type="button"
-                onClick={() => onNavigate('monthly')}
-                className="text-[11px] font-medium text-[#57534E] dark:text-[#A8A29E] hover:text-[#1C1917] dark:hover:text-[#F5F5F0] underline underline-offset-4 whitespace-nowrap"
-              >
-                Manage
-              </button>
-            )}
-          </div>
-          <p
-            data-testid="kpi-income"
-            className="mt-2 font-mono text-2xl font-semibold tabular-nums tracking-tight text-[#15803D] dark:text-[#4ADE80]"
-          >
-            {formatCurrency(
-              timeframe === 'monthly' ? monthlyOverview.salaryReceived : metrics.periodIncome,
-              currency,
-              hideBalances
-            )}
-          </p>
-          <p className="mt-2 text-xs text-[#78716C] dark:text-[#A8A29E] flex items-center gap-1 truncate">
-            {timeframe === 'monthly' ? (
-              monthlyOverview.salaryPending > 0 ? (
-                <span className="text-[#92400E] dark:text-[#FCD34D]">
-                  {formatCurrency(monthlyOverview.salaryPending, currency, hideBalances)} pending credit
-                </span>
-              ) : monthlyOverview.additionalIncome > 0 ? (
-                <span>
-                  + {formatCurrency(monthlyOverview.additionalIncome, currency, hideBalances)} additional income
-                </span>
-              ) : monthlyOverview.salaryReceived > 0 ? (
-                <span>Credited to available funds</span>
-              ) : (
-                <span>Set monthly salary in Monthly Salary</span>
-              )
-            ) : metrics.incomeDeltaPct !== null ? (
-              <>
-                <ArrowUpRight className="w-3.5 h-3.5 text-[#15803D] dark:text-[#4ADE80]" aria-hidden="true" />
-                <span>
-                  {metrics.incomeDeltaPct >= 0 ? '+' : ''}
-                  {metrics.incomeDeltaPct}% vs previous period
-                </span>
-              </>
-            ) : (
-              <span>No prior period baseline</span>
-            )}
-          </p>
-        </div>
-
-        <div className="p-5 rounded-xl bg-white dark:bg-[#1A1A18] border border-[#E7E5E0] dark:border-[#2A2A27]">
-          <p className="text-xs font-medium text-[#78716C] dark:text-[#A8A29E]">
-            {timeframe === 'monthly' ? 'Total Spent This Month' : `${activeTimeframeLabel} Expenses`}
-          </p>
-          <p
-            data-testid="kpi-expenses"
-            className="mt-2 font-mono text-2xl font-semibold tabular-nums tracking-tight text-[#1C1917] dark:text-[#F5F5F0]"
-          >
-            {formatCurrency(metrics.periodExpenses, currency, hideBalances)}
-          </p>
-          <p className="mt-2 text-xs text-[#78716C] dark:text-[#A8A29E] flex items-center gap-1">
-            {timeframe === 'monthly' && monthlyOverview.salaryReceived > 0 ? (
-              <span className="tabular-nums">
-                {monthlyOverview.salarySpentPct}% of salary spent
-              </span>
-            ) : metrics.expenseDeltaPct !== null ? (
-              <>
-                <ArrowDownRight className="w-3.5 h-3.5 text-[#78716C]" aria-hidden="true" />
-                <span>
-                  {metrics.expenseDeltaPct >= 0 ? '+' : ''}
-                  {metrics.expenseDeltaPct}% vs previous period
-                </span>
-              </>
-            ) : (
-              <span>{metrics.transactionCount} recorded entries</span>
-            )}
-          </p>
-        </div>
-
-        <div className="p-5 rounded-xl bg-white dark:bg-[#1A1A18] border border-[#E7E5E0] dark:border-[#2A2A27]">
-          <p className="text-xs font-medium text-[#78716C] dark:text-[#A8A29E]">
-            {timeframe === 'monthly' ? 'Remaining Monthly Funds' : 'Net Savings'}
-          </p>
-          <p
-            data-testid="kpi-savings"
             className={`mt-2 font-mono text-2xl font-semibold tabular-nums tracking-tight ${
-              (timeframe === 'monthly' ? monthlyOverview.remainingMonthlyFunds : metrics.periodSavings) >= 0
+              kpis.availableBalance >= 0
                 ? 'text-[#1C1917] dark:text-[#F5F5F0]'
                 : 'text-[#B91C1C] dark:text-[#FCA5A5]'
             }`}
           >
+            {formatCurrency(kpis.availableBalance, currency, hideBalances)}
+          </p>
+          <p className="mt-2 text-xs text-[#78716C] dark:text-[#A8A29E] truncate">
+            {isFreshAccount ? 'Actual money across all funds' : 'Live ledger + loans + savings sync'}
+          </p>
+        </div>
+
+        {/* 2. Monthly Salary */}
+        <div className="p-5 rounded-xl bg-white dark:bg-[#1A1A18] border border-[#E7E5E0] dark:border-[#2A2A27]">
+          <div className="flex items-center justify-between gap-2">
+            <p className="text-xs font-medium text-[#78716C] dark:text-[#A8A29E]">
+              Monthly Salary
+            </p>
+            <button
+              type="button"
+              onClick={() => onNavigate('monthly')}
+              className="text-[11px] font-medium text-[#57534E] dark:text-[#A8A29E] hover:text-[#1C1917] dark:hover:text-[#F5F5F0] underline underline-offset-4 whitespace-nowrap"
+            >
+              Manage
+            </button>
+          </div>
+          <p
+            data-testid="kpi-salary"
+            className="mt-2 font-mono text-2xl font-semibold tabular-nums tracking-tight text-[#15803D] dark:text-[#4ADE80]"
+          >
+            {formatCurrency(kpis.monthlySalary, currency, hideBalances)}
+          </p>
+          <p className="mt-2 text-xs text-[#78716C] dark:text-[#A8A29E] truncate">
+            {kpis.salaryPending > 0 ? (
+              <span className="text-[#92400E] dark:text-[#FCD34D]">
+                {formatCurrency(kpis.salaryPending, currency, hideBalances)} pending credit
+              </span>
+            ) : kpis.monthlySalary > 0 ? (
+              `Received in ${currentMonthLabel}`
+            ) : (
+              'No salary received this month'
+            )}
+          </p>
+        </div>
+
+        {/* 3. Additional Income */}
+        <div className="p-5 rounded-xl bg-white dark:bg-[#1A1A18] border border-[#E7E5E0] dark:border-[#2A2A27]">
+          <div className="flex items-center justify-between gap-2">
+            <p className="text-xs font-medium text-[#78716C] dark:text-[#A8A29E]">
+              Additional Income
+            </p>
+            {onAddIncome && (
+              <button
+                type="button"
+                onClick={onAddIncome}
+                className="text-[11px] font-medium text-[#57534E] dark:text-[#A8A29E] hover:text-[#1C1917] dark:hover:text-[#F5F5F0] underline underline-offset-4 whitespace-nowrap"
+              >
+                Add income
+              </button>
+            )}
+          </div>
+          <p
+            data-testid="kpi-additional-income"
+            className="mt-2 font-mono text-2xl font-semibold tabular-nums tracking-tight text-[#15803D] dark:text-[#4ADE80]"
+          >
+            {formatCurrency(kpis.additionalIncome, currency, hideBalances)}
+          </p>
+          <p className="mt-2 text-xs text-[#78716C] dark:text-[#A8A29E] tabular-nums truncate">
+            {kpis.additionalIncome > 0
+              ? `Total month income: ${formatCurrency(monthlySummary.totalIncome, currency, hideBalances)}`
+              : 'Bonuses, freelance & other earnings'}
+          </p>
+        </div>
+
+        {/* 4. Total Expenses */}
+        <div className="p-5 rounded-xl bg-white dark:bg-[#1A1A18] border border-[#E7E5E0] dark:border-[#2A2A27]">
+          <div className="flex items-center justify-between gap-2">
+            <p className="text-xs font-medium text-[#78716C] dark:text-[#A8A29E]">
+              {timeframe === 'monthly' ? 'Total Expenses' : `${activeTimeframeLabel} Expenses`}
+            </p>
+            <button
+              type="button"
+              onClick={onAddTransaction}
+              className="text-[11px] font-medium text-[#57534E] dark:text-[#A8A29E] hover:text-[#1C1917] dark:hover:text-[#F5F5F0] underline underline-offset-4 whitespace-nowrap"
+            >
+              Add expense
+            </button>
+          </div>
+          <p
+            data-testid="kpi-expenses"
+            className="mt-2 font-mono text-2xl font-semibold tabular-nums tracking-tight text-[#1C1917] dark:text-[#F5F5F0]"
+          >
             {formatCurrency(
-              timeframe === 'monthly' ? monthlyOverview.remainingMonthlyFunds : metrics.periodSavings,
+              timeframe === 'monthly' ? kpis.totalExpenses : timeframeMetrics.periodExpenses,
               currency,
               hideBalances
             )}
           </p>
           <p className="mt-2 text-xs text-[#78716C] dark:text-[#A8A29E] tabular-nums truncate">
-            {timeframe === 'monthly'
-              ? monthlyOverview.totalMonthlyIncome > 0
-                ? `Savings: ${formatCurrency(monthlyOverview.savingsAmount, currency, hideBalances)} · ${monthlyOverview.salarySavedPct}% saved`
-                : monthlyOverview.carryForwardBalance !== 0
-                ? `Includes ${formatCurrency(monthlyOverview.carryForwardBalance, currency, hideBalances)} carry-forward`
-                : 'Carries forward into next month'
-              : metrics.periodIncome > 0
-              ? `${metrics.savingsRate}% savings rate`
-              : 'Add income to track rate'}
+            {timeframe === 'monthly' && kpis.monthlySalary > 0
+              ? `${monthlySummary.salarySpentPct}% of monthly salary spent`
+              : `${timeframeMetrics.transactionCount} operating entries`}
+          </p>
+        </div>
+
+        {/* 5. Remaining Monthly Funds */}
+        <div className="p-5 rounded-xl bg-white dark:bg-[#1A1A18] border border-[#E7E5E0] dark:border-[#2A2A27]">
+          <p className="text-xs font-medium text-[#78716C] dark:text-[#A8A29E]">
+            Remaining Monthly Funds
+          </p>
+          <p
+            data-testid="kpi-remaining-funds"
+            className={`mt-2 font-mono text-2xl font-semibold tabular-nums tracking-tight ${
+              kpis.remainingMonthlyFunds >= 0
+                ? 'text-[#1C1917] dark:text-[#F5F5F0]'
+                : 'text-[#B91C1C] dark:text-[#FCA5A5]'
+            }`}
+          >
+            {formatCurrency(kpis.remainingMonthlyFunds, currency, hideBalances)}
+          </p>
+          <p className="mt-2 text-xs text-[#78716C] dark:text-[#A8A29E] tabular-nums truncate">
+            {monthlySummary.carryForwardBalance !== 0
+              ? `Includes ${formatCurrency(monthlySummary.carryForwardBalance, currency, hideBalances)} carried forward`
+              : 'Income & opening funds minus outflows'}
+          </p>
+        </div>
+
+        {/* 6. Total Savings */}
+        <div className="p-5 rounded-xl bg-white dark:bg-[#1A1A18] border border-[#E7E5E0] dark:border-[#2A2A27]">
+          <div className="flex items-center justify-between gap-2">
+            <p className="text-xs font-medium text-[#78716C] dark:text-[#A8A29E]">
+              Total Savings
+            </p>
+            <button
+              type="button"
+              onClick={() => onNavigate('goals')}
+              className="text-[11px] font-medium text-[#57534E] dark:text-[#A8A29E] hover:text-[#1C1917] dark:hover:text-[#F5F5F0] underline underline-offset-4 whitespace-nowrap"
+            >
+              Goals
+            </button>
+          </div>
+          <p
+            data-testid="kpi-total-savings"
+            className="mt-2 font-mono text-2xl font-semibold tabular-nums tracking-tight text-[#1C1917] dark:text-[#F5F5F0]"
+          >
+            {formatCurrency(kpis.totalSavings, currency, hideBalances)}
+          </p>
+          <p className="mt-2 text-xs text-[#78716C] dark:text-[#A8A29E] tabular-nums truncate">
+            {savingsProgress.items.length > 0
+              ? `${savingsProgress.items.length} goal${savingsProgress.items.length > 1 ? 's' : ''} · ${kpis.savingsProgressPct}% of target`
+              : 'Allocated across savings goals'}
+          </p>
+        </div>
+
+        {/* 7. Outstanding Loans */}
+        <div className="p-5 rounded-xl bg-white dark:bg-[#1A1A18] border border-[#E7E5E0] dark:border-[#2A2A27]">
+          <div className="flex items-center justify-between gap-2">
+            <p className="text-xs font-medium text-[#78716C] dark:text-[#A8A29E]">
+              Outstanding Loans
+            </p>
+            <button
+              type="button"
+              onClick={() => onNavigate('loans')}
+              className="text-[11px] font-medium text-[#57534E] dark:text-[#A8A29E] hover:text-[#1C1917] dark:hover:text-[#F5F5F0] underline underline-offset-4 whitespace-nowrap"
+            >
+              Manage
+            </button>
+          </div>
+          <p
+            data-testid="kpi-outstanding-loans"
+            className={`mt-2 font-mono text-2xl font-semibold tabular-nums tracking-tight ${
+              kpis.outstandingLoans > 0
+                ? 'text-[#B91C1C] dark:text-[#FCA5A5]'
+                : 'text-[#1C1917] dark:text-[#F5F5F0]'
+            }`}
+          >
+            {formatCurrency(kpis.outstandingLoans, currency, hideBalances)}
+          </p>
+          <p className="mt-2 text-xs text-[#78716C] dark:text-[#A8A29E] truncate">
+            {kpis.activeDebtCount > 0
+              ? `${kpis.activeDebtCount} active loan${kpis.activeDebtCount > 1 ? 's' : ''} owed`
+              : 'No outstanding debt'}
+          </p>
+        </div>
+
+        {/* 8. Money to Receive */}
+        <div className="p-5 rounded-xl bg-white dark:bg-[#1A1A18] border border-[#E7E5E0] dark:border-[#2A2A27]">
+          <div className="flex items-center justify-between gap-2">
+            <p className="text-xs font-medium text-[#78716C] dark:text-[#A8A29E]">
+              Money to Receive
+            </p>
+            <button
+              type="button"
+              onClick={() => onNavigate('loans')}
+              className="text-[11px] font-medium text-[#57534E] dark:text-[#A8A29E] hover:text-[#1C1917] dark:hover:text-[#F5F5F0] underline underline-offset-4 whitespace-nowrap"
+            >
+              Track
+            </button>
+          </div>
+          <p
+            data-testid="kpi-money-to-receive"
+            className={`mt-2 font-mono text-2xl font-semibold tabular-nums tracking-tight ${
+              kpis.moneyToReceive > 0
+                ? 'text-[#15803D] dark:text-[#4ADE80]'
+                : 'text-[#1C1917] dark:text-[#F5F5F0]'
+            }`}
+          >
+            {formatCurrency(kpis.moneyToReceive, currency, hideBalances)}
+          </p>
+          <p className="mt-2 text-xs text-[#78716C] dark:text-[#A8A29E] truncate">
+            {kpis.activeReceivableCount > 0
+              ? `${kpis.activeReceivableCount} pending receivable${kpis.activeReceivableCount > 1 ? 's' : ''}`
+              : 'No pending receivables'}
           </p>
         </div>
       </div>
 
-      {/* Main Chart + Top Categories Split */}
+      {/* Row 2: Monthly Income vs Expenses Chart + Category-Wise Spending Breakdown */}
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
-        <section className="lg:col-span-2 p-6 rounded-xl bg-white dark:bg-[#1A1A18] border border-[#E7E5E0] dark:border-[#2A2A27]">
-          <div className="flex items-center justify-between mb-6">
+        <section
+          data-testid="dashboard-income-expense-chart"
+          className="lg:col-span-2 p-6 rounded-xl bg-white dark:bg-[#1A1A18] border border-[#E7E5E0] dark:border-[#2A2A27]"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-3 mb-6">
             <div>
               <h3 className="text-base font-semibold text-[#1C1917] dark:text-[#F5F5F0]">
-                Six-Month Cash Flow
+                Monthly Income vs Expenses
               </h3>
               <p className="text-xs text-[#78716C] dark:text-[#A8A29E] mt-0.5">
-                Income vs expenses trend · Monthly totals
+                Six-month operating cash flow · Excludes loan principal & savings transfers
               </p>
             </div>
             <div className="flex items-center gap-4 text-xs text-[#57534E] dark:text-[#A8A29E]">
@@ -360,35 +432,25 @@ export function DashboardView({
                 Income
               </span>
               <span className="flex items-center gap-1.5">
-                <span className="w-2.5 h-2.5 rounded-xs bg-[#78716C]" aria-hidden="true" />
+                <span className="w-2.5 h-2.5 rounded-xs bg-[#44403C] dark:bg-[#A8A29E]" aria-hidden="true" />
                 Expenses
               </span>
             </div>
           </div>
 
-          {!hasCashFlowData ? (
+          {!hasChartData ? (
             <div className="h-[260px] flex flex-col items-center justify-center text-center px-4 rounded-lg bg-[#FAF9F6] dark:bg-[#141413] border border-dashed border-[#E7E5E0] dark:border-[#2A2A27]">
               <p className="text-sm font-medium text-[#1C1917] dark:text-[#F5F5F0]">
-                No cash flow data yet
+                No monthly cash flow data yet
               </p>
               <p className="text-xs text-[#78716C] dark:text-[#A8A29E] mt-1 max-w-sm">
-                Start by adding your first expense or income to see your six-month trend in INR.
+                Record your salary or log your first expense to compare monthly income and spending in INR.
               </p>
             </div>
           ) : (
             <div className="h-[260px] w-full">
               <ResponsiveContainer width="100%" height="100%">
-                <AreaChart data={monthlySeries} margin={{ top: 6, right: 8, left: -12, bottom: 0 }}>
-                  <defs>
-                    <linearGradient id="incomeGrad" x1="0" y1="0" x2="0" y2="1">
-                      <stop offset="5%" stopColor="#15803D" stopOpacity={0.18} />
-                      <stop offset="95%" stopColor="#15803D" stopOpacity={0} />
-                    </linearGradient>
-                    <linearGradient id="expenseGrad" x1="0" y1="0" x2="0" y2="1">
-                      <stop offset="5%" stopColor="#78716C" stopOpacity={0.15} />
-                      <stop offset="95%" stopColor="#78716C" stopOpacity={0} />
-                    </linearGradient>
-                  </defs>
+                <BarChart data={monthlySeries} margin={{ top: 6, right: 8, left: -12, bottom: 0 }}>
                   <CartesianGrid strokeDasharray="3 3" stroke={gridColor} vertical={false} />
                   <XAxis
                     dataKey="label"
@@ -403,6 +465,7 @@ export function DashboardView({
                     tickFormatter={(v) => formatCurrency(Number(v), currency, hideBalances, true)}
                   />
                   <Tooltip
+                    cursor={{ fill: isDark ? 'rgba(255,255,255,0.04)' : 'rgba(28,25,23,0.04)' }}
                     contentStyle={{
                       backgroundColor: isDark ? '#1A1A18' : '#FFFFFF',
                       borderColor: isDark ? '#2A2A27' : '#E7E5E0',
@@ -414,44 +477,45 @@ export function DashboardView({
                       formatCurrency(Number(value ?? 0), currency, hideBalances)
                     }
                   />
-                  <Area
-                    type="monotone"
+                  <Bar
                     dataKey="income"
                     name="Income"
-                    stroke="#15803D"
-                    strokeWidth={2}
-                    fill="url(#incomeGrad)"
+                    fill="#15803D"
+                    radius={[4, 4, 0, 0]}
+                    maxBarSize={30}
                   />
-                  <Area
-                    type="monotone"
+                  <Bar
                     dataKey="expenses"
                     name="Expenses"
-                    stroke={isDark ? '#A8A29E' : '#57534E'}
-                    strokeWidth={2}
-                    fill="url(#expenseGrad)"
+                    fill={isDark ? '#A8A29E' : '#44403C'}
+                    radius={[4, 4, 0, 0]}
+                    maxBarSize={30}
                   />
-                </AreaChart>
+                </BarChart>
               </ResponsiveContainer>
             </div>
           )}
         </section>
 
-        {/* Top Categories */}
-        <section className="p-6 rounded-xl bg-white dark:bg-[#1A1A18] border border-[#E7E5E0] dark:border-[#2A2A27] flex flex-col justify-between">
+        {/* Category-Wise Spending Breakdown */}
+        <section
+          data-testid="dashboard-category-breakdown"
+          className="p-6 rounded-xl bg-white dark:bg-[#1A1A18] border border-[#E7E5E0] dark:border-[#2A2A27] flex flex-col justify-between"
+        >
           <div>
             <div className="flex items-center justify-between mb-5">
               <div>
                 <h3 className="text-base font-semibold text-[#1C1917] dark:text-[#F5F5F0]">
-                  Top Categories
+                  Category-Wise Spending
                 </h3>
                 <p className="text-xs text-[#78716C] dark:text-[#A8A29E] mt-0.5">
-                  {activeTimeframeLabel} expense share
+                  {activeTimeframeLabel} expense breakdown
                 </p>
               </div>
               <button
                 type="button"
                 onClick={() => onNavigate('analytics')}
-                className="text-xs font-medium text-[#57534E] dark:text-[#A8A29E] hover:text-[#1C1917] dark:hover:text-[#F5F5F0] transition-colors"
+                className="text-xs font-medium text-[#57534E] dark:text-[#A8A29E] hover:text-[#1C1917] dark:hover:text-[#F5F5F0] transition-colors whitespace-nowrap"
               >
                 Full analytics
               </button>
@@ -460,7 +524,7 @@ export function DashboardView({
             {categoryBreakdown.length === 0 ? (
               <div className="py-10 text-center space-y-3">
                 <p className="text-sm text-[#78716C] dark:text-[#A8A29E]">
-                  No expenses logged for this timeframe.
+                  No expenses logged for this period.
                 </p>
                 <button
                   type="button"
@@ -472,19 +536,16 @@ export function DashboardView({
               </div>
             ) : (
               <div className="space-y-4">
-                {/* Biggest Spending Category highlight */}
                 <div
                   data-testid="dashboard-biggest-category"
-                  className="p-3 rounded-lg bg-[#FAF9F6] dark:bg-[#141413] border border-[#ECEAE4] dark:border-[#262623] flex items-center justify-between gap-3"
+                  className="pb-3 border-b border-[#ECEAE4] dark:border-[#262623] flex items-center justify-between gap-3"
                 >
                   <div className="min-w-0">
                     <p className="text-[11px] font-medium text-[#78716C] dark:text-[#A8A29E]">
                       Biggest Spending Category
                     </p>
                     <p className="text-sm font-semibold text-[#1C1917] dark:text-[#F5F5F0] truncate mt-0.5">
-                      {workspace.categories.find((c) => c.id === categoryBreakdown[0].categoryId)?.icon
-                        ? `${workspace.categories.find((c) => c.id === categoryBreakdown[0].categoryId)?.icon} `
-                        : ''}
+                      {categoryBreakdown[0].icon ? `${categoryBreakdown[0].icon} ` : ''}
                       {categoryBreakdown[0].name}
                     </p>
                   </div>
@@ -498,34 +559,34 @@ export function DashboardView({
                   </div>
                 </div>
 
-                {categoryBreakdown.map((item) => {
-                  const catIcon = workspace.categories.find((c) => c.id === item.categoryId)?.icon;
-                  return (
-                    <div key={item.categoryId} className="space-y-1.5">
-                      <div className="flex items-center justify-between text-sm">
-                        <span className="font-medium text-[#1C1917] dark:text-[#F5F5F0] truncate pr-2">
-                          {catIcon ? `${catIcon} ` : ''}
-                          {item.name}
-                        </span>
-                        <span className="font-mono text-xs tabular-nums text-[#57534E] dark:text-[#D6D3D1] shrink-0">
-                          {formatCurrency(item.amount, currency, hideBalances)} · {item.share}%
-                        </span>
-                      </div>
-                      <div className="h-1.5 w-full rounded-full bg-[#ECEAE4] dark:bg-[#2A2A27] overflow-hidden">
-                        <div
-                          className="h-full rounded-full transition-all duration-300"
-                          style={{ width: `${Math.max(4, item.share)}%`, backgroundColor: item.color }}
-                        />
-                      </div>
+                {categoryBreakdown.slice(0, 5).map((item) => (
+                  <div key={item.categoryId} className="space-y-1.5">
+                    <div className="flex items-center justify-between text-sm">
+                      <span className="font-medium text-[#1C1917] dark:text-[#F5F5F0] truncate pr-2">
+                        {item.icon ? `${item.icon} ` : ''}
+                        {item.name}
+                      </span>
+                      <span className="font-mono text-xs tabular-nums text-[#57534E] dark:text-[#D6D3D1] shrink-0">
+                        {formatCurrency(item.amount, currency, hideBalances)} · {item.share}%
+                      </span>
                     </div>
-                  );
-                })}
+                    <div className="h-1.5 w-full rounded-full bg-[#ECEAE4] dark:bg-[#2A2A27] overflow-hidden">
+                      <div
+                        className="h-full rounded-full transition-all duration-300"
+                        style={{
+                          width: `${Math.max(4, item.share)}%`,
+                          backgroundColor: item.color,
+                        }}
+                      />
+                    </div>
+                  </div>
+                ))}
               </div>
             )}
           </div>
 
           <div className="pt-4 mt-6 border-t border-[#E7E5E0] dark:border-[#2A2A27] flex items-center justify-between text-xs text-[#78716C] dark:text-[#A8A29E]">
-            <span>Monthly Salary & Budget</span>
+            <span>Monthly Salary & Categories</span>
             <button
               type="button"
               onClick={() => onNavigate('monthly')}
@@ -538,31 +599,252 @@ export function DashboardView({
         </section>
       </div>
 
-      {/* Bottom Row: Insights & Recent Transactions + Upcoming Bills */}
+      {/* Row 3: Monthly Budget Progress + Savings Progress */}
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+        {/* Monthly Budget Progress */}
+        <section
+          data-testid="dashboard-budget-progress"
+          className="p-6 rounded-xl bg-white dark:bg-[#1A1A18] border border-[#E7E5E0] dark:border-[#2A2A27] flex flex-col justify-between"
+        >
+          <div>
+            <div className="flex items-center justify-between gap-2 mb-5">
+              <div>
+                <h3 className="text-base font-semibold text-[#1C1917] dark:text-[#F5F5F0]">
+                  Monthly Budget Progress
+                </h3>
+                <p className="text-xs text-[#78716C] dark:text-[#A8A29E] mt-0.5">
+                  {currentMonthLabel} category spending limits
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => onNavigate('budgets')}
+                className="text-xs font-medium text-[#57534E] dark:text-[#A8A29E] hover:text-[#1C1917] dark:hover:text-[#F5F5F0] flex items-center gap-1 whitespace-nowrap"
+              >
+                <span>Manage budgets</span>
+                <ArrowRight className="w-3.5 h-3.5" aria-hidden="true" />
+              </button>
+            </div>
+
+            {budgetProgress.evaluations.length === 0 ? (
+              <div className="py-8 text-center space-y-3">
+                <p className="text-sm font-medium text-[#1C1917] dark:text-[#F5F5F0]">
+                  No monthly budgets configured yet
+                </p>
+                <p className="text-xs text-[#78716C] dark:text-[#A8A29E] max-w-sm mx-auto">
+                  Set monthly limits for Rent, Food, Groceries, or Utilities to monitor live utilization here.
+                </p>
+                <button
+                  type="button"
+                  onClick={() => onNavigate('budgets')}
+                  className="px-3.5 py-2 text-xs font-medium rounded-lg border border-[#D6D3D1] dark:border-[#333330] text-[#1C1917] dark:text-[#F5F5F0] hover:bg-[#F5F5F4] dark:hover:bg-[#242420]"
+                >
+                  Set Monthly Budgets
+                </button>
+              </div>
+            ) : (
+              <div className="space-y-4">
+                <div className="pb-3 border-b border-[#ECEAE4] dark:border-[#262623]">
+                  <div className="flex items-center justify-between text-xs mb-1.5">
+                    <span className="text-[#57534E] dark:text-[#A8A29E]">
+                      Overall Budget Used ({budgetProgress.overallPct}%)
+                    </span>
+                    <span className="font-mono tabular-nums font-medium text-[#1C1917] dark:text-[#F5F5F0]">
+                      {formatCurrency(budgetProgress.totalSpent, currency, hideBalances)} /{' '}
+                      {formatCurrency(budgetProgress.totalLimit, currency, hideBalances)}
+                    </span>
+                  </div>
+                  <div className="h-2 w-full rounded-full bg-[#ECEAE4] dark:bg-[#2A2A27] overflow-hidden">
+                    <div
+                      className={`h-full rounded-full transition-all duration-300 ${
+                        budgetProgress.overallPct >= 100
+                          ? 'bg-[#B91C1C]'
+                          : budgetProgress.overallPct >= 80
+                          ? 'bg-[#B45309]'
+                          : 'bg-[#15803D]'
+                      }`}
+                      style={{ width: `${Math.min(100, Math.max(2, budgetProgress.overallPct))}%` }}
+                    />
+                  </div>
+                </div>
+
+                <div className="space-y-3.5">
+                  {budgetProgress.evaluations.slice(0, 4).map((item) => {
+                    const catIcon = workspace.categories.find(
+                      (c) => c.id === item.budget.categoryId
+                    )?.icon;
+                    return (
+                      <div key={item.budget.id} className="space-y-1.5">
+                        <div className="flex items-center justify-between gap-2 text-xs">
+                          <span className="font-medium text-[#1C1917] dark:text-[#F5F5F0] truncate">
+                            {catIcon ? `${catIcon} ` : ''}
+                            {item.categoryName}
+                          </span>
+                          <span className="font-mono tabular-nums text-[#57534E] dark:text-[#D6D3D1] shrink-0">
+                            {formatCurrency(item.spent, currency, hideBalances)} /{' '}
+                            {formatCurrency(item.budget.monthlyLimit, currency, hideBalances)} ·{' '}
+                            <span
+                              className={
+                                item.status === 'exceeded'
+                                  ? 'text-[#B91C1C] dark:text-[#FCA5A5] font-semibold'
+                                  : item.status === 'warning'
+                                  ? 'text-[#B45309] dark:text-[#FBBF24] font-semibold'
+                                  : 'text-[#15803D] dark:text-[#4ADE80]'
+                              }
+                            >
+                              {item.percentUsed}%{' '}
+                              {item.status === 'exceeded'
+                                ? 'Exceeded'
+                                : item.status === 'warning'
+                                ? 'Near limit'
+                                : 'On track'}
+                            </span>
+                          </span>
+                        </div>
+                        <div className="h-1.5 w-full rounded-full bg-[#ECEAE4] dark:bg-[#2A2A27] overflow-hidden">
+                          <div
+                            className={`h-full rounded-full transition-all duration-300 ${
+                              item.status === 'exceeded'
+                                ? 'bg-[#B91C1C]'
+                                : item.status === 'warning'
+                                ? 'bg-[#B45309]'
+                                : 'bg-[#15803D]'
+                            }`}
+                            style={{ width: `${Math.min(100, Math.max(2, item.percentUsed))}%` }}
+                          />
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+          </div>
+        </section>
+
+        {/* Savings Progress */}
+        <section
+          data-testid="dashboard-savings-progress"
+          className="p-6 rounded-xl bg-white dark:bg-[#1A1A18] border border-[#E7E5E0] dark:border-[#2A2A27] flex flex-col justify-between"
+        >
+          <div>
+            <div className="flex items-center justify-between gap-2 mb-5">
+              <div>
+                <h3 className="text-base font-semibold text-[#1C1917] dark:text-[#F5F5F0]">
+                  Savings Progress
+                </h3>
+                <p className="text-xs text-[#78716C] dark:text-[#A8A29E] mt-0.5">
+                  Allocated funds across personal savings goals
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => onNavigate('goals')}
+                className="text-xs font-medium text-[#57534E] dark:text-[#A8A29E] hover:text-[#1C1917] dark:hover:text-[#F5F5F0] flex items-center gap-1 whitespace-nowrap"
+              >
+                <span>Manage goals</span>
+                <ArrowRight className="w-3.5 h-3.5" aria-hidden="true" />
+              </button>
+            </div>
+
+            {savingsProgress.items.length === 0 ? (
+              <div className="py-8 text-center space-y-3">
+                <p className="text-sm font-medium text-[#1C1917] dark:text-[#F5F5F0]">
+                  No savings goals created yet
+                </p>
+                <p className="text-xs text-[#78716C] dark:text-[#A8A29E] max-w-sm mx-auto">
+                  Create goals for an Emergency Fund, Travel, or Investments to track live savings allocations.
+                </p>
+                <button
+                  type="button"
+                  onClick={() => onNavigate('goals')}
+                  className="px-3.5 py-2 text-xs font-medium rounded-lg border border-[#D6D3D1] dark:border-[#333330] text-[#1C1917] dark:text-[#F5F5F0] hover:bg-[#F5F5F4] dark:hover:bg-[#242420]"
+                >
+                  Create Savings Goal
+                </button>
+              </div>
+            ) : (
+              <div className="space-y-4">
+                <div className="pb-3 border-b border-[#ECEAE4] dark:border-[#262623]">
+                  <div className="flex items-center justify-between text-xs mb-1.5">
+                    <span className="text-[#57534E] dark:text-[#A8A29E]">
+                      Combined Progress ({savingsProgress.overallPct}%)
+                    </span>
+                    <span className="font-mono tabular-nums font-medium text-[#1C1917] dark:text-[#F5F5F0]">
+                      {formatCurrency(savingsProgress.totalSaved, currency, hideBalances)} /{' '}
+                      {formatCurrency(savingsProgress.totalTarget, currency, hideBalances)}
+                    </span>
+                  </div>
+                  <div className="h-2 w-full rounded-full bg-[#ECEAE4] dark:bg-[#2A2A27] overflow-hidden">
+                    <div
+                      className="h-full rounded-full bg-[#15803D] transition-all duration-300"
+                      style={{
+                        width: `${Math.min(100, Math.max(2, savingsProgress.overallPct))}%`,
+                      }}
+                    />
+                  </div>
+                </div>
+
+                <div className="space-y-3.5">
+                  {savingsProgress.items.slice(0, 4).map(({ goal, percent }) => (
+                    <div key={goal.id} className="space-y-1.5">
+                      <div className="flex items-center justify-between gap-2 text-xs">
+                        <span className="font-medium text-[#1C1917] dark:text-[#F5F5F0] truncate">
+                          {goal.name}
+                        </span>
+                        <span className="font-mono tabular-nums text-[#57534E] dark:text-[#D6D3D1] shrink-0">
+                          {formatCurrency(goal.currentAmount, currency, hideBalances)} /{' '}
+                          {formatCurrency(goal.targetAmount, currency, hideBalances)} · {percent}%
+                        </span>
+                      </div>
+                      <div className="h-1.5 w-full rounded-full bg-[#ECEAE4] dark:bg-[#2A2A27] overflow-hidden">
+                        <div
+                          className="h-full rounded-full bg-[#15803D] transition-all duration-300"
+                          style={{ width: `${Math.min(100, Math.max(2, percent))}%` }}
+                        />
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+          </div>
+        </section>
+      </div>
+
+      {/* Row 4: Recent Transactions + Monthly Financial Summary & Upcoming Bills/Loans */}
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
-        {/* Recent Transactions */}
-        <section className="lg:col-span-2 p-6 rounded-xl bg-white dark:bg-[#1A1A18] border border-[#E7E5E0] dark:border-[#2A2A27]">
+        {/* Recent Transactions (with live Edit/Delete recalculation) */}
+        <section
+          data-testid="dashboard-recent-transactions"
+          className="lg:col-span-2 p-6 rounded-xl bg-white dark:bg-[#1A1A18] border border-[#E7E5E0] dark:border-[#2A2A27]"
+        >
           <div className="flex items-center justify-between mb-4">
-            <h3 className="text-base font-semibold text-[#1C1917] dark:text-[#F5F5F0]">
-              Recent Transactions
-            </h3>
+            <div>
+              <h3 className="text-base font-semibold text-[#1C1917] dark:text-[#F5F5F0]">
+                Recent Transactions
+              </h3>
+              <p className="text-xs text-[#78716C] dark:text-[#A8A29E] mt-0.5">
+                Every addition, edit, or deletion recalculates all balances automatically
+              </p>
+            </div>
             <button
               type="button"
               onClick={() => onNavigate('transactions')}
-              className="text-xs font-medium text-[#57534E] dark:text-[#A8A29E] hover:text-[#1C1917] dark:hover:text-[#F5F5F0] flex items-center gap-1"
+              className="text-xs font-medium text-[#57534E] dark:text-[#A8A29E] hover:text-[#1C1917] dark:hover:text-[#F5F5F0] flex items-center gap-1 whitespace-nowrap"
             >
               <span>View all</span>
               <ArrowRight className="w-3.5 h-3.5" aria-hidden="true" />
             </button>
           </div>
 
-          {recentTx.length === 0 ? (
+          {recentTransactions.length === 0 ? (
             <div className="py-12 text-center space-y-3">
               <p className="text-sm font-medium text-[#1C1917] dark:text-[#F5F5F0]">
                 No transactions yet
               </p>
               <p className="text-xs text-[#78716C] dark:text-[#A8A29E] max-w-md mx-auto">
-                Start by adding your first expense, recording income, or setting your opening balance.
+                Start by recording your monthly salary, adding your first expense, or setting your opening balance.
               </p>
               <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
                 <button
@@ -572,15 +854,13 @@ export function DashboardView({
                 >
                   Add First Expense
                 </button>
-                {onAddIncome && (
-                  <button
-                    type="button"
-                    onClick={onAddIncome}
-                    className="px-4 py-2 text-xs font-medium rounded-lg border border-[#D6D3D1] dark:border-[#333330] text-[#1C1917] dark:text-[#F5F5F0] hover:bg-[#F5F5F4] dark:hover:bg-[#242420]"
-                  >
-                    Log Income
-                  </button>
-                )}
+                <button
+                  type="button"
+                  onClick={() => onNavigate('monthly')}
+                  className="px-4 py-2 text-xs font-medium rounded-lg border border-[#D6D3D1] dark:border-[#333330] text-[#1C1917] dark:text-[#F5F5F0] hover:bg-[#F5F5F4] dark:hover:bg-[#242420]"
+                >
+                  Record Salary
+                </button>
                 <button
                   type="button"
                   onClick={() => setFundsModalOpen(true)}
@@ -592,33 +872,75 @@ export function DashboardView({
             </div>
           ) : (
             <div className="divide-y divide-[#ECEAE4] dark:divide-[#262623]">
-              {recentTx.map((tx) => {
-                const catName =
-                  workspace.categories.find((c) => c.id === tx.categoryId)?.name ?? 'General';
+              {recentTransactions.map((tx) => {
+                const cat = workspace.categories.find((c) => c.id === tx.categoryId);
+                const isSavings = isSavingsTransferTransaction(tx);
+                const label = tx.loanFlow
+                  ? getLoanFlowLabel(tx.loanFlow)
+                  : isSavings
+                  ? 'Savings Allocation'
+                  : cat
+                  ? `${cat.icon ? `${cat.icon} ` : ''}${cat.name}`
+                  : 'General';
+                const isLoanLinked = Boolean(tx.loanId);
+
                 return (
                   <div
                     key={tx.id}
-                    className="py-3 flex items-center justify-between gap-4 hover:bg-[#FAF9F6] dark:hover:bg-[#1F1F1C] -mx-2 px-2 rounded-lg transition-colors"
+                    className="py-3 flex items-center justify-between gap-3 hover:bg-[#FAF9F6] dark:hover:bg-[#1F1F1C] -mx-2 px-2 rounded-lg transition-colors"
                   >
-                    <div className="min-w-0">
+                    <div className="min-w-0 flex-1">
                       <p className="text-sm font-medium text-[#1C1917] dark:text-[#F5F5F0] truncate">
                         {tx.title}
                       </p>
                       <p className="text-xs text-[#78716C] dark:text-[#A8A29E] mt-0.5 truncate">
-                        {tx.loanFlow ? getLoanFlowLabel(tx.loanFlow) : catName} · {formatIndianDate(tx.date)} · {tx.paymentMethod}
-                        {tx.recurrence !== 'none' ? ` · ${tx.recurrence}` : ''}
+                        {label} · {formatIndianDate(tx.date)} · {tx.paymentMethod}
                       </p>
                     </div>
-                    <span
-                      className={`font-mono text-sm font-medium tabular-nums shrink-0 ${
-                        tx.type === 'income'
-                          ? 'text-[#15803D] dark:text-[#4ADE80]'
-                          : 'text-[#1C1917] dark:text-[#F5F5F0]'
-                      }`}
-                    >
-                      {tx.type === 'income' ? '+' : '-'}
-                      {formatCurrency(tx.amount, currency, hideBalances)}
-                    </span>
+
+                    <div className="flex items-center gap-2 shrink-0">
+                      <span
+                        className={`font-mono text-sm font-medium tabular-nums ${
+                          tx.type === 'income'
+                            ? 'text-[#15803D] dark:text-[#4ADE80]'
+                            : 'text-[#1C1917] dark:text-[#F5F5F0]'
+                        }`}
+                      >
+                        {tx.type === 'income' ? '+' : '-'}
+                        {formatCurrency(tx.amount, currency, hideBalances)}
+                      </span>
+
+                      {isLoanLinked ? (
+                        <button
+                          type="button"
+                          onClick={() => onNavigate('loans')}
+                          className="text-[11px] font-medium text-[#57534E] dark:text-[#A8A29E] hover:text-[#1C1917] dark:hover:text-[#F5F5F0] underline underline-offset-2 whitespace-nowrap ml-1"
+                        >
+                          Loans
+                        </button>
+                      ) : (
+                        <div className="flex items-center gap-0.5 ml-1">
+                          {onEditTransaction && (
+                            <button
+                              type="button"
+                              onClick={() => onEditTransaction(tx)}
+                              aria-label={`Edit transaction ${tx.title}`}
+                              className="p-1.5 rounded-md text-[#78716C] hover:text-[#1C1917] dark:hover:text-[#F5F5F0] hover:bg-[#ECEAE4] dark:hover:bg-[#2A2A27]"
+                            >
+                              <Pencil className="w-3.5 h-3.5" />
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => handleDeleteRecent(tx)}
+                            aria-label={`Delete transaction ${tx.title}`}
+                            className="p-1.5 rounded-md text-[#78716C] hover:text-[#B91C1C] dark:hover:text-[#FCA5A5] hover:bg-[#FEF2F2] dark:hover:bg-[#2B1717]"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      )}
+                    </div>
                   </div>
                 );
               })}
@@ -626,154 +948,192 @@ export function DashboardView({
           )}
         </section>
 
-        {/* Financial Insights & Upcoming Bills */}
+        {/* Right Column: Monthly Financial Summary + Upcoming Bills & Loan Repayments */}
         <div className="space-y-6">
-          <section className="p-6 rounded-xl bg-white dark:bg-[#1A1A18] border border-[#E7E5E0] dark:border-[#2A2A27]">
-            <h3 className="text-base font-semibold text-[#1C1917] dark:text-[#F5F5F0] mb-4">
-              Financial Insights
-            </h3>
-            {insights.length === 0 ? (
+          {/* Monthly Financial Summary */}
+          <section
+            data-testid="dashboard-monthly-summary"
+            className="p-6 rounded-xl bg-white dark:bg-[#1A1A18] border border-[#E7E5E0] dark:border-[#2A2A27] space-y-4"
+          >
+            <div className="flex items-center justify-between gap-2">
+              <div>
+                <h3 className="text-base font-semibold text-[#1C1917] dark:text-[#F5F5F0]">
+                  Monthly Financial Summary
+                </h3>
+                <p className="text-xs text-[#78716C] dark:text-[#A8A29E] mt-0.5">
+                  {currentMonthLabel} balance reconciliation
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => onNavigate('reports')}
+                className="text-xs font-medium text-[#57534E] dark:text-[#A8A29E] hover:text-[#1C1917] dark:hover:text-[#F5F5F0] whitespace-nowrap"
+              >
+                Reports
+              </button>
+            </div>
+
+            <dl className="divide-y divide-[#ECEAE4] dark:divide-[#262623] text-xs">
+              <div className="py-2 flex items-center justify-between gap-2">
+                <dt className="text-[#57534E] dark:text-[#A8A29E]">Opening / Carried Forward</dt>
+                <dd className="font-mono tabular-nums font-medium text-[#1C1917] dark:text-[#F5F5F0]">
+                  {formatCurrency(monthlySummary.carryForwardBalance, currency, hideBalances)}
+                </dd>
+              </div>
+              <div className="py-2 flex items-center justify-between gap-2">
+                <dt className="text-[#57534E] dark:text-[#A8A29E]">+ Monthly Salary Received</dt>
+                <dd className="font-mono tabular-nums font-medium text-[#15803D] dark:text-[#4ADE80]">
+                  +{formatCurrency(monthlySummary.salaryReceived, currency, hideBalances)}
+                </dd>
+              </div>
+              <div className="py-2 flex items-center justify-between gap-2">
+                <dt className="text-[#57534E] dark:text-[#A8A29E]">+ Additional Income</dt>
+                <dd className="font-mono tabular-nums font-medium text-[#15803D] dark:text-[#4ADE80]">
+                  +{formatCurrency(monthlySummary.additionalIncome, currency, hideBalances)}
+                </dd>
+              </div>
+              <div className="py-2 flex items-center justify-between gap-2">
+                <dt className="text-[#57534E] dark:text-[#A8A29E]">− Total Expenses</dt>
+                <dd className="font-mono tabular-nums font-medium text-[#1C1917] dark:text-[#F5F5F0]">
+                  -{formatCurrency(monthlySummary.totalExpenses, currency, hideBalances)}
+                </dd>
+              </div>
+              {monthlySummary.savingsAllocatedInMonth > 0 && (
+                <div className="py-2 flex items-center justify-between gap-2">
+                  <dt className="text-[#57534E] dark:text-[#A8A29E]">− Savings Transfers</dt>
+                  <dd className="font-mono tabular-nums font-medium text-[#1C1917] dark:text-[#F5F5F0]">
+                    -{formatCurrency(monthlySummary.savingsAllocatedInMonth, currency, hideBalances)}
+                  </dd>
+                </div>
+              )}
+              <div className="py-2 flex items-center justify-between gap-2">
+                <dt className="text-[#57534E] dark:text-[#A8A29E]">± Loans & Fund Adjustments</dt>
+                <dd
+                  className={`font-mono tabular-nums font-medium ${
+                    monthlySummary.loanNetFlowInMonth > 0
+                      ? 'text-[#15803D] dark:text-[#4ADE80]'
+                      : monthlySummary.loanNetFlowInMonth < 0
+                      ? 'text-[#B91C1C] dark:text-[#FCA5A5]'
+                      : 'text-[#57534E] dark:text-[#A8A29E]'
+                  }`}
+                >
+                  {monthlySummary.loanNetFlowInMonth >= 0 ? '+' : ''}
+                  {formatCurrency(monthlySummary.loanNetFlowInMonth, currency, hideBalances)}
+                </dd>
+              </div>
+              <div className="pt-3 pb-1 flex items-center justify-between gap-2 text-sm">
+                <dt className="font-semibold text-[#1C1917] dark:text-[#F5F5F0]">
+                  Remaining Monthly Funds
+                </dt>
+                <dd
+                  className={`font-mono tabular-nums font-semibold ${
+                    monthlySummary.remainingMonthlyFunds >= 0
+                      ? 'text-[#1C1917] dark:text-[#F5F5F0]'
+                      : 'text-[#B91C1C] dark:text-[#FCA5A5]'
+                  }`}
+                >
+                  {formatCurrency(monthlySummary.remainingMonthlyFunds, currency, hideBalances)}
+                </dd>
+              </div>
+            </dl>
+
+            <div className="pt-2 border-t border-[#ECEAE4] dark:border-[#262623] flex items-center justify-between text-[11px] text-[#78716C] dark:text-[#A8A29E] tabular-nums">
+              <span>
+                Net Monthly Surplus:{' '}
+                <strong className="font-mono text-[#1C1917] dark:text-[#F5F5F0]">
+                  {formatCurrency(monthlySummary.netMonthlySavings, currency, hideBalances)}
+                </strong>
+              </span>
+              <span>
+                {monthlySummary.salaryReceived > 0
+                  ? `${monthlySummary.salarySavedPct}% salary saved`
+                  : '0% salary saved'}
+              </span>
+            </div>
+          </section>
+
+          {/* Upcoming Bills & Loan Repayments */}
+          <section
+            data-testid="dashboard-upcoming-obligations"
+            className="p-6 rounded-xl bg-white dark:bg-[#1A1A18] border border-[#E7E5E0] dark:border-[#2A2A27]"
+          >
+            <div className="flex items-center justify-between gap-2 mb-4">
+              <h3 className="text-base font-semibold text-[#1C1917] dark:text-[#F5F5F0]">
+                Upcoming Bills & Loans
+              </h3>
+              <div className="flex items-center gap-3 text-xs font-medium text-[#57534E] dark:text-[#A8A29E]">
+                <button
+                  type="button"
+                  onClick={() => onNavigate('subscriptions')}
+                  className="hover:text-[#1C1917] dark:hover:text-[#F5F5F0]"
+                >
+                  Bills
+                </button>
+                <span aria-hidden="true">·</span>
+                <button
+                  type="button"
+                  onClick={() => onNavigate('loans')}
+                  className="hover:text-[#1C1917] dark:hover:text-[#F5F5F0]"
+                >
+                  Loans
+                </button>
+              </div>
+            </div>
+
+            {upcomingObligations.length === 0 ? (
               <p className="text-xs text-[#78716C] dark:text-[#A8A29E]">
-                Add transactions and budgets to unlock personalized spending recommendations.
+                No upcoming bills or loan repayments due in the next 30 days.
               </p>
             ) : (
               <div className="divide-y divide-[#ECEAE4] dark:divide-[#262623]">
-                {insights.slice(0, 3).map((item) => (
-                  <div key={item.id} className="py-3 first:pt-0 last:pb-0 space-y-1">
-                    <div className="flex items-center gap-1.5 text-xs font-medium">
-                      {item.severity === 'positive' && (
-                        <CheckCircle2 className="w-3.5 h-3.5 text-[#15803D] dark:text-[#4ADE80]" aria-hidden="true" />
-                      )}
-                      {(item.severity === 'warning' || item.severity === 'alert') && (
-                        <AlertTriangle
-                          className={`w-3.5 h-3.5 ${
-                            item.severity === 'alert'
-                              ? 'text-[#B91C1C] dark:text-[#FCA5A5]'
-                              : 'text-[#B45309] dark:text-[#FBBF24]'
-                          }`}
-                          aria-hidden="true"
-                        />
-                      )}
-                      {item.severity === 'neutral' && (
-                        <Info className="w-3.5 h-3.5 text-[#57534E] dark:text-[#A8A29E]" aria-hidden="true" />
-                      )}
-                      <span className="text-[#57534E] dark:text-[#A8A29E]">{item.label}</span>
+                {upcomingObligations.map((item) => (
+                  <div
+                    key={item.id}
+                    className="py-2.5 first:pt-0 last:pb-0 flex items-center justify-between gap-3"
+                  >
+                    <div className="min-w-0">
+                      <p className="text-sm font-medium text-[#1C1917] dark:text-[#F5F5F0] truncate">
+                        {item.icon ? `${item.icon} ` : ''}
+                        {item.title}
+                      </p>
+                      <p className="text-xs text-[#78716C] dark:text-[#A8A29E] truncate">
+                        {item.isRecordedThisMonth ? (
+                          <span className="text-[#15803D] dark:text-[#4ADE80]">
+                            Recorded this month
+                          </span>
+                        ) : item.isOverdue ? (
+                          <span className="text-[#B91C1C] dark:text-[#FCA5A5] font-medium">
+                            Overdue by {Math.abs(item.daysUntil)}d
+                          </span>
+                        ) : item.daysUntil === 0 ? (
+                          'Due today'
+                        ) : (
+                          `Due ${formatIndianDate(item.dueDate)} (${item.daysUntil}d)`
+                        )}{' '}
+                        · {item.subtitle}
+                      </p>
                     </div>
-                    <p className="text-sm font-medium text-[#1C1917] dark:text-[#F5F5F0]">
-                      {item.title}
-                    </p>
-                    <p className="text-xs text-[#78716C] dark:text-[#A8A29E] leading-relaxed">
-                      {item.detail}
-                    </p>
+                    <span
+                      className={`font-mono text-sm font-medium tabular-nums shrink-0 ${
+                        item.kind === 'loan' && item.loanDirection === 'lent'
+                          ? 'text-[#15803D] dark:text-[#4ADE80]'
+                          : 'text-[#1C1917] dark:text-[#F5F5F0]'
+                      }`}
+                    >
+                      {item.kind === 'loan' && item.loanDirection === 'lent' ? '+' : ''}
+                      {formatCurrency(item.amount, currency, hideBalances)}
+                    </span>
                   </div>
                 ))}
               </div>
             )}
           </section>
-
-          {loanSummary && (
-            <section
-              data-testid="dashboard-loans-card"
-              className="p-6 rounded-xl bg-white dark:bg-[#1A1A18] border border-[#E7E5E0] dark:border-[#2A2A27] space-y-4"
-            >
-              <div className="flex items-center justify-between">
-                <h3 className="text-base font-semibold text-[#1C1917] dark:text-[#F5F5F0]">
-                  Loans & Borrowings
-                </h3>
-                <button
-                  type="button"
-                  onClick={() => onNavigate('loans')}
-                  className="text-xs font-medium text-[#57534E] dark:text-[#A8A29E] hover:text-[#1C1917] dark:hover:text-[#F5F5F0] flex items-center gap-1"
-                >
-                  <span>Manage</span>
-                  <ArrowRight className="w-3.5 h-3.5" aria-hidden="true" />
-                </button>
-              </div>
-              <div className="grid grid-cols-2 gap-3">
-                <div className="p-3 rounded-lg bg-[#FAF9F6] dark:bg-[#141413] border border-[#ECEAE4] dark:border-[#262623]">
-                  <p className="text-[11px] text-[#78716C] dark:text-[#A8A29E]">Outstanding Debt</p>
-                  <p className="mt-1 font-mono text-sm font-semibold tabular-nums text-[#B91C1C] dark:text-[#FCA5A5]">
-                    {formatCurrency(loanSummary.totalOutstandingDebt, currency, hideBalances)}
-                  </p>
-                </div>
-                <div className="p-3 rounded-lg bg-[#FAF9F6] dark:bg-[#141413] border border-[#ECEAE4] dark:border-[#262623]">
-                  <p className="text-[11px] text-[#78716C] dark:text-[#A8A29E]">Receivables</p>
-                  <p className="mt-1 font-mono text-sm font-semibold tabular-nums text-[#15803D] dark:text-[#4ADE80]">
-                    {formatCurrency(loanSummary.totalReceivablesPending, currency, hideBalances)}
-                  </p>
-                </div>
-              </div>
-              <p className="text-xs text-[#78716C] dark:text-[#A8A29E]">
-                {(workspace.loans ?? []).length === 0
-                  ? 'No loans or borrowings recorded yet.'
-                  : loanSummary.overdueCount > 0
-                  ? `${loanSummary.overdueCount} overdue · ${loanSummary.upcomingDue.length} upcoming repayments`
-                  : loanSummary.upcomingDue.length > 0
-                  ? `${loanSummary.upcomingDue.length} upcoming due date${loanSummary.upcomingDue.length > 1 ? 's' : ''} tracked`
-                  : `${loanSummary.activeDebtCount + loanSummary.activeReceivableCount} active loans · no due dates soon`}
-              </p>
-            </section>
-          )}
-
-          <section
-            data-testid="dashboard-recurring-card"
-            className="p-6 rounded-xl bg-white dark:bg-[#1A1A18] border border-[#E7E5E0] dark:border-[#2A2A27]"
-          >
-            <div className="flex items-center justify-between mb-4">
-              <h3 className="text-base font-semibold text-[#1C1917] dark:text-[#F5F5F0]">
-                Upcoming Recurring Payments
-              </h3>
-              <button
-                type="button"
-                onClick={() => onNavigate('monthly')}
-                className="text-xs font-medium text-[#57534E] dark:text-[#A8A29E] hover:text-[#1C1917] dark:hover:text-[#F5F5F0]"
-              >
-                Manage
-              </button>
-            </div>
-            {upcomingBills.length === 0 ? (
-              <p className="text-xs text-[#78716C] dark:text-[#A8A29E]">
-                No recurring payments due in the next 30 days.
-              </p>
-            ) : (
-              <div className="divide-y divide-[#ECEAE4] dark:divide-[#262623]">
-                {upcomingBills.map((sub) => {
-                  const cat = workspace.categories.find((c) => c.id === sub.categoryId);
-                  const recordedThisMonth = Boolean(
-                    isRecurringRecordedForMonth(sub, workspace.transactions, monthKey)
-                  );
-                  return (
-                    <div key={sub.id} className="py-2.5 first:pt-0 last:pb-0 flex items-center justify-between gap-3">
-                      <div className="min-w-0">
-                        <p className="text-sm font-medium text-[#1C1917] dark:text-[#F5F5F0] truncate">
-                          {cat?.icon ? `${cat.icon} ` : ''}
-                          {sub.name}
-                        </p>
-                        <p className="text-xs text-[#78716C] dark:text-[#A8A29E]">
-                          {recordedThisMonth
-                            ? 'Recorded this month'
-                            : sub.daysUntil < 0
-                            ? `Overdue by ${Math.abs(sub.daysUntil)}d`
-                            : sub.daysUntil === 0
-                            ? 'Due today'
-                            : `Due in ${sub.daysUntil}d`}{' '}
-                          · {sub.autoPay ? 'Auto-pay' : 'Manual'}
-                        </p>
-                      </div>
-                      <span className="font-mono text-sm font-medium tabular-nums text-[#1C1917] dark:text-[#F5F5F0] shrink-0">
-                        {formatCurrency(sub.amount, currency, hideBalances)}
-                      </span>
-                    </div>
-                  );
-                })}
-              </div>
-            )}
-          </section>
         </div>
       </div>
+
       <FundsCorrectionModal
         open={fundsModalOpen}
-        currentAvailableFunds={metrics.totalBalance}
+        currentAvailableFunds={kpis.availableBalance}
         onClose={() => setFundsModalOpen(false)}
         onSuccess={showNotice}
         title={isFreshAccount ? 'Set Opening Balance' : 'Adjust Available Funds'}

@@ -93,6 +93,7 @@ export interface Transaction {
   salaryMonthKey?: string;
   recurringTemplateId?: string;
   recurringMonthKey?: string;
+  goalId?: string;
 }
 
 export type SalaryStatus = 'pending' | 'received';

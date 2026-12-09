@@ -275,6 +275,7 @@ function WorkspaceShell() {
                   onNavigate={handleNavClick}
                   onAddTransaction={() => openAddTransaction('expense')}
                   onAddIncome={() => openAddTransaction('income')}
+                  onEditTransaction={openEditTransaction}
                 />
               )}
               {activeView === 'monthly' && (

@@ -26,6 +26,11 @@ import type {
   WorkspaceData,
 } from '../types/finance';
 import { advanceDueDate, getTodayIstIso } from '../utils/finance';
+import {
+  applyGoalContributionSync,
+  applyTransactionDeleteSync,
+  applyTransactionUpdateSync,
+} from '../utils/sync';
 
 export interface LoanActionResult {
   ok: boolean;
@@ -450,20 +455,14 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
 
   const updateTransaction = useCallback(
     (id: string, patch: Partial<Omit<Transaction, 'id' | 'createdAt'>>) => {
-      mutateWorkspace((prev) => ({
-        ...prev,
-        transactions: prev.transactions.map((t) => (t.id === id ? { ...t, ...patch } : t)),
-      }));
+      mutateWorkspace((prev) => applyTransactionUpdateSync(prev, id, patch));
     },
     [mutateWorkspace]
   );
 
   const deleteTransaction = useCallback(
     (id: string) => {
-      mutateWorkspace((prev) => ({
-        ...prev,
-        transactions: prev.transactions.filter((t) => t.id !== id),
-      }));
+      mutateWorkspace((prev) => applyTransactionDeleteSync(prev, id));
     },
     [mutateWorkspace]
   );
@@ -619,36 +618,9 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
   const contributeToGoal = useCallback(
     (id: string, amount: number, logTransaction: boolean) => {
       if (!Number.isFinite(amount) || amount <= 0) return;
-      mutateWorkspace((prev) => {
-        const goal = prev.goals.find((g) => g.id === id);
-        if (!goal) return prev;
-        const nextGoals = prev.goals.map((g) =>
-          g.id === id
-            ? { ...g, currentAmount: Math.round((g.currentAmount + amount) * 100) / 100 }
-            : g
-        );
-        if (!logTransaction) {
-          return { ...prev, goals: nextGoals };
-        }
-        const tx: Transaction = {
-          id: makeId('tx'),
-          title: `Savings Transfer — ${goal.name}`,
-          amount,
-          type: 'expense',
-          categoryId: 'cat-personal',
-          date: getTodayIstIso(),
-          notes: `Contribution toward ${goal.name}`,
-          tags: ['savings', 'goal'],
-          recurrence: 'none',
-          paymentMethod: 'Bank Transfer',
-          createdAt: new Date().toISOString(),
-        };
-        return {
-          ...prev,
-          goals: nextGoals,
-          transactions: [tx, ...prev.transactions],
-        };
-      });
+      mutateWorkspace((prev) =>
+        applyGoalContributionSync(prev, id, amount, logTransaction, getTodayIstIso(), makeId('tx'))
+      );
     },
     [mutateWorkspace]
   );

@@ -15,6 +15,7 @@ import {
   getMonthKey,
   getTimeframeBounds,
   getTodayIstIso,
+  isSavingsTransferTx,
   parseIsoDate,
 } from './finance';
 import { roundInr } from './loans';
@@ -197,7 +198,7 @@ export function computeMonthlyOverview(
   );
 
   const monthAllTx = workspace.transactions.filter((tx) => getMonthKey(tx.date) === safeMonthKey);
-  const monthOperatingTx = monthAllTx.filter((tx) => !tx.loanFlow);
+  const monthOperatingTx = monthAllTx.filter((tx) => !tx.loanFlow && !isSavingsTransferTx(tx));
 
   const monthIncome = monthOperatingTx
     .filter((tx) => tx.type === 'income')
@@ -231,9 +232,19 @@ export function computeMonthlyOverview(
       .reduce((sum, tx) => sum + (tx.type === 'income' ? tx.amount : -tx.amount), 0)
   );
 
+  const savingsTransferOutInMonth = roundInr(
+    monthAllTx
+      .filter((tx) => isSavingsTransferTx(tx))
+      .reduce((sum, tx) => sum + tx.amount, 0)
+  );
+
   // Exact closing remaining balance for this month (which carries forward into next month)
   const remainingMonthlyFunds = roundInr(
-    carryForwardBalance + totalMonthlyIncome + loanNetFlowInMonth - totalExpenses
+    carryForwardBalance +
+      totalMonthlyIncome +
+      loanNetFlowInMonth -
+      totalExpenses -
+      savingsTransferOutInMonth
   );
 
   const savingsAmount = roundInr(totalMonthlyIncome - totalExpenses);
@@ -254,6 +265,7 @@ export function computeMonthlyOverview(
         (tx) =>
           tx.type === 'expense' &&
           !tx.loanFlow &&
+          !isSavingsTransferTx(tx) &&
           tx.date >= dailyBounds.start &&
           tx.date <= dailyBounds.end
       )
@@ -265,6 +277,7 @@ export function computeMonthlyOverview(
         (tx) =>
           tx.type === 'expense' &&
           !tx.loanFlow &&
+          !isSavingsTransferTx(tx) &&
           tx.date >= weeklyBounds.start &&
           tx.date <= weeklyBounds.end
       )
@@ -284,7 +297,7 @@ export function computeMonthlyOverview(
   // Previous month comparison
   const prevMonthKey = shiftMonthKey(safeMonthKey, -1);
   const prevOpTx = workspace.transactions.filter(
-    (tx) => !tx.loanFlow && getMonthKey(tx.date) === prevMonthKey
+    (tx) => !tx.loanFlow && !isSavingsTransferTx(tx) && getMonthKey(tx.date) === prevMonthKey
   );
   const prevIncome = roundInr(
     prevOpTx.filter((tx) => tx.type === 'income').reduce((sum, tx) => sum + tx.amount, 0)
@@ -302,7 +315,9 @@ export function computeMonthlyOverview(
     const mk = shiftMonthKey(safeMonthKey, -i);
     const d = parseIsoDate(`${mk}-01`);
     const label = d.toLocaleDateString('en-IN', { month: 'short' });
-    const txInM = workspace.transactions.filter((tx) => !tx.loanFlow && getMonthKey(tx.date) === mk);
+    const txInM = workspace.transactions.filter(
+      (tx) => !tx.loanFlow && !isSavingsTransferTx(tx) && getMonthKey(tx.date) === mk
+    );
     const sal = roundInr(
       txInM.filter((tx) => isSalaryTransaction(tx)).reduce((s, tx) => s + tx.amount, 0)
     );

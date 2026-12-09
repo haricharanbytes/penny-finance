@@ -442,19 +442,25 @@ function calcDeltaPct(current: number, previous: number): number | null {
   return Math.round(((current - previous) / previous) * 100);
 }
 
+export function isSavingsTransferTx(tx: Transaction): boolean {
+  if (tx.type !== 'expense') return false;
+  if (tx.goalId) return true;
+  return Array.isArray(tx.tags) && tx.tags.includes('savings') && tx.tags.includes('goal');
+}
+
 export function computeDashboardMetrics(
   transactions: Transaction[],
   timeframe: TimeframeFilter,
   referenceDate: Date = getIstReferenceDate()
 ): DashboardMetrics {
-  // Available funds (totalBalance) includes ALL inflows & outflows, including loan borrowings, repayments, lendings & recoveries
+  // Available funds (totalBalance) includes ALL inflows & outflows, including loan cashflows & savings transfers
   const totalBalance = transactions.reduce(
     (sum, tx) => sum + (tx.type === 'income' ? tx.amount : -tx.amount),
     0
   );
 
-  // Operating income & expenses exclude principal loan flows (tx.loanFlow) so repayments are NEVER double-counted as expenses or income
-  const operatingTx = transactions.filter((tx) => !tx.loanFlow);
+  // Operating income & expenses exclude principal loan flows (tx.loanFlow) and savings allocations so neither is double-counted
+  const operatingTx = transactions.filter((tx) => !tx.loanFlow && !isSavingsTransferTx(tx));
   const { start, end, prevStart, prevEnd } = getTimeframeBounds(timeframe, referenceDate);
   const currentTx = filterTransactionsByRange(operatingTx, start, end);
   const prevTx = filterTransactionsByRange(operatingTx, prevStart, prevEnd);
@@ -495,7 +501,11 @@ export function evaluateBudgets(
   monthKey: string
 ): BudgetEvaluation[] {
   const monthExpenses = transactions.filter(
-    (tx) => tx.type === 'expense' && !tx.loanFlow && getMonthKey(tx.date) === monthKey
+    (tx) =>
+      tx.type === 'expense' &&
+      !tx.loanFlow &&
+      !isSavingsTransferTx(tx) &&
+      getMonthKey(tx.date) === monthKey
   );
 
   return budgets
@@ -537,7 +547,9 @@ export function computeMonthlySeries(
     const d = new Date(referenceDate.getFullYear(), referenceDate.getMonth() - i, 1);
     const key = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
     const label = d.toLocaleDateString('en-IN', { month: 'short' });
-    const monthTx = transactions.filter((tx) => !tx.loanFlow && getMonthKey(tx.date) === key);
+    const monthTx = transactions.filter(
+      (tx) => !tx.loanFlow && !isSavingsTransferTx(tx) && getMonthKey(tx.date) === key
+    );
     const income = monthTx
       .filter((tx) => tx.type === 'income')
       .reduce((sum, tx) => sum + tx.amount, 0);
@@ -565,7 +577,9 @@ export function computeFinancialYearSeries(
     const d = new Date(fyStartYear, 3 + offset, 1);
     const key = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
     const label = d.toLocaleDateString('en-IN', { month: 'short' });
-    const monthTx = transactions.filter((tx) => !tx.loanFlow && getMonthKey(tx.date) === key);
+    const monthTx = transactions.filter(
+      (tx) => !tx.loanFlow && !isSavingsTransferTx(tx) && getMonthKey(tx.date) === key
+    );
     const income = monthTx
       .filter((tx) => tx.type === 'income')
       .reduce((sum, tx) => sum + tx.amount, 0);
@@ -588,7 +602,9 @@ export function computeCategoryBreakdown(
   categories: Category[],
   type: TransactionType = 'expense'
 ): { categoryId: string; name: string; color: string; amount: number; share: number; count: number }[] {
-  const filtered = transactions.filter((tx) => tx.type === type && !tx.loanFlow);
+  const filtered = transactions.filter(
+    (tx) => tx.type === type && !tx.loanFlow && !isSavingsTransferTx(tx)
+  );
   const total = filtered.reduce((sum, tx) => sum + tx.amount, 0);
   const grouped = new Map<string, { amount: number; count: number }>();
 
