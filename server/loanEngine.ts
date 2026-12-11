@@ -1,4 +1,3 @@
-import crypto from 'crypto';
 import type {
   LoanAuditEntry,
   LoanCategory,
@@ -27,7 +26,10 @@ export class LoanTransactionError extends Error {
 }
 
 function makeServerId(prefix: string): string {
-  return `${prefix}-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`;
+  const bytes = new Uint8Array(4);
+  globalThis.crypto.getRandomValues(bytes);
+  const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+  return `${prefix}-${Date.now()}-${hex}`;
 }
 
 function sanitizeCategory(raw: unknown): LoanCategory {

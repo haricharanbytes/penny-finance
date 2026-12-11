@@ -1,4 +1,3 @@
-import crypto from 'crypto';
 import type { SalaryConfig, SalaryRecord, SalaryStatus, Transaction } from '../src/types/finance.ts';
 import { INDIAN_PAYMENT_METHODS } from '../src/types/finance.ts';
 import { advanceDueDate, formatMonthYearIst, getTodayIstIso } from '../src/utils/finance.ts';
@@ -15,7 +14,10 @@ export class SalaryTransactionError extends Error {
 }
 
 function makeServerId(prefix: string): string {
-  return `${prefix}-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`;
+  const bytes = new Uint8Array(4);
+  globalThis.crypto.getRandomValues(bytes);
+  const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+  return `${prefix}-${Date.now()}-${hex}`;
 }
 
 function sanitizePaymentMethod(raw: unknown): string {

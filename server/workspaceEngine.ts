@@ -1,4 +1,3 @@
-import crypto from 'crypto';
 import type {
   AppSettings,
   Budget,
@@ -70,7 +69,10 @@ const VALID_JOURNAL_MOODS = new Set<JournalEntry['mood']>(['positive', 'neutral'
 const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 
 function makeServerId(prefix: string): string {
-  return `${prefix}-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`;
+  const bytes = new Uint8Array(4);
+  globalThis.crypto.getRandomValues(bytes);
+  const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+  return `${prefix}-${Date.now()}-${hex}`;
 }
 
 function asNonEmptyString(value: unknown, field: string, maxLen = 200): string {
