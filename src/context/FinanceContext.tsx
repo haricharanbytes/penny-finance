@@ -197,7 +197,12 @@ interface FinanceContextValue {
     recoveryQuestion?: string;
     recoveryAnswer?: string;
   }) => Promise<{ ok: boolean; error?: string; recoveryCode?: string }>;
-  signIn: (username: string, password: string) => Promise<{ ok: boolean; error?: string }>;
+  signIn: (
+    username: string,
+    password: string,
+    options?: { deferUnlock?: boolean }
+  ) => Promise<{ ok: boolean; error?: string; username?: string; displayName?: string }>;
+  completeDeferredSignIn: () => void;
   signOut: () => Promise<void>;
   fetchRecoveryOptions: (username: string) => Promise<{
     ok: boolean;
@@ -308,6 +313,7 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
   const tokenRef = useRef<string | null>(null);
   const ownerUsernameRef = useRef<string | undefined>(undefined);
   const workspaceRef = useRef<WorkspaceData | null>(null);
+  const pendingAuthStatusRef = useRef<AuthStatusResponse | null>(null);
   const clientIdRef = useRef<string>(makeId('dev'));
   const revisionRef = useRef<number>(-1);
   const pendingQueueRef = useRef<QueuedMutation[]>([]);
@@ -938,8 +944,15 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
     [apiFetch, fetchWorkspace]
   );
 
+  const completeDeferredSignIn = useCallback(() => {
+    const nextStatus = pendingAuthStatusRef.current;
+    if (!nextStatus) return;
+    pendingAuthStatusRef.current = null;
+    setAuthStatus(nextStatus);
+  }, []);
+
   const signIn = useCallback(
-    async (username: string, password: string) => {
+    async (username: string, password: string, options?: { deferUnlock?: boolean }) => {
       try {
         const res = await apiFetch('/api/auth/login', {
           method: 'POST',
@@ -974,20 +987,30 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
         ownerUsernameRef.current = data.username;
         revisionRef.current = -1;
         workspaceRef.current = null;
-        setAuthStatus((prev) => ({
+        const nextStatus: AuthStatusResponse = {
           authenticated: true,
           needsSetup: false,
-          usesEnvCredentials: prev?.usesEnvCredentials ?? false,
+          usesEnvCredentials: false,
           username: data.username,
           displayName: data.displayName,
           hasRecoverySetup: data.hasRecoverySetup,
           recoveryQuestion: data.recoveryQuestion,
-        }));
+        };
+        if (options?.deferUnlock) {
+          pendingAuthStatusRef.current = nextStatus;
+        } else {
+          pendingAuthStatusRef.current = null;
+          setAuthStatus(nextStatus);
+        }
         await fetchWorkspace(true, true);
         if (pendingQueueRef.current.length > 0) {
           void flushMutationQueue();
         }
-        return { ok: true };
+        return {
+          ok: true,
+          username: data.username,
+          displayName: data.displayName,
+        };
       } catch {
         return { ok: false, error: 'Unable to reach authentication server.' };
       }
@@ -1699,6 +1722,7 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
       setupOwner,
       registerAccount,
       signIn,
+      completeDeferredSignIn,
       signOut,
       fetchRecoveryOptions,
       resetPassword,
@@ -1750,6 +1774,7 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
       setupOwner,
       registerAccount,
       signIn,
+      completeDeferredSignIn,
       signOut,
       fetchRecoveryOptions,
       resetPassword,

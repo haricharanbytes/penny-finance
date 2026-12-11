@@ -1,6 +1,9 @@
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
+  AlertCircle,
   ArrowLeft,
+  ArrowRight,
+  CheckCircle2,
   Eye,
   EyeOff,
   KeyRound,
@@ -21,14 +24,23 @@ const PRESET_QUESTIONS = [
 ];
 
 export function AuthView() {
-  const { signIn, registerAccount, fetchRecoveryOptions, resetPassword } = useFinance();
+  const {
+    signIn,
+    completeDeferredSignIn,
+    registerAccount,
+    fetchRecoveryOptions,
+    resetPassword,
+  } = useFinance();
 
   const [mode, setMode] = useState<AuthMode>('login');
 
-  // Shared / Login state
+  // Shared / Login state managed via React useState hooks
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
+  const [fieldErrors, setFieldErrors] = useState<{ username?: string; password?: string }>({});
+  const [successMessage, setSuccessMessage] = useState<string | null>(null);
+  const unlockTimerRef = useRef<number | null>(null);
 
   // Registration state
   const [displayName, setDisplayName] = useState('');
@@ -53,10 +65,20 @@ export function AuthView() {
   const [info, setInfo] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
 
+  useEffect(() => {
+    return () => {
+      if (unlockTimerRef.current !== null) {
+        window.clearTimeout(unlockTimerRef.current);
+      }
+    };
+  }, []);
+
   const switchMode = (next: AuthMode) => {
     setMode(next);
     setError(null);
     setInfo(null);
+    setFieldErrors({});
+    setSuccessMessage(null);
     if (next === 'reset') {
       setResetStep('lookup');
       setLoadedQuestion(null);
@@ -71,15 +93,37 @@ export function AuthView() {
     e.preventDefault();
     setError(null);
     setInfo(null);
+    setSuccessMessage(null);
 
-    if (!username.trim() || !password) {
-      setError('Enter both your username and password.');
+    const nextFieldErrors: { username?: string; password?: string } = {};
+    const cleanUser = username.trim();
+    if (!cleanUser) {
+      nextFieldErrors.username = 'Please enter your User ID or username.';
+    } else if (cleanUser.length < 3) {
+      nextFieldErrors.username = 'User ID must be at least 3 characters.';
+    }
+    if (!password) {
+      nextFieldErrors.password = 'Please enter your password.';
+    }
+
+    if (nextFieldErrors.username || nextFieldErrors.password) {
+      setFieldErrors(nextFieldErrors);
       return;
     }
+
+    setFieldErrors({});
     setSubmitting(true);
     try {
-      const res = await signIn(username.trim(), password);
-      if (!res.ok) setError(res.error ?? 'Invalid username or password.');
+      const res = await signIn(cleanUser, password, { deferUnlock: true });
+      if (!res.ok) {
+        setError(res.error ?? 'Invalid User ID or password. Please check your credentials and try again.');
+        return;
+      }
+      const signedInName = res.displayName || res.username || cleanUser;
+      setSuccessMessage(`Login successful! Welcome back, ${signedInName}. Opening your workspace...`);
+      unlockTimerRef.current = window.setTimeout(() => {
+        completeDeferredSignIn();
+      }, 750);
     } finally {
       setSubmitting(false);
     }
@@ -337,21 +381,43 @@ export function AuthView() {
                   htmlFor="auth-username"
                   className="block text-sm font-medium text-[#44403C] dark:text-[#D6D3D1] mb-1.5"
                 >
-                  Username
+                  User ID / Username
                 </label>
                 <input
                   id="auth-username"
                   type="text"
                   value={username}
-                  onChange={(e) => setUsername(e.target.value)}
-                  placeholder="Enter username"
+                  disabled={Boolean(successMessage)}
+                  onChange={(e) => {
+                    setUsername(e.target.value);
+                    if (fieldErrors.username) {
+                      setFieldErrors((prev) => ({ ...prev, username: undefined }));
+                    }
+                    if (error) setError(null);
+                  }}
+                  placeholder="Enter your User ID"
                   autoComplete="username"
                   autoCapitalize="none"
                   autoCorrect="off"
                   spellCheck={false}
+                  aria-invalid={Boolean(fieldErrors.username)}
+                  aria-describedby={fieldErrors.username ? 'auth-username-error' : undefined}
                   required
-                  className="w-full px-3.5 py-2.5 text-sm rounded-lg bg-white dark:bg-[#1A1A18] border border-[#D6D3D1] dark:border-[#333330] text-[#1C1917] dark:text-[#F5F5F0] focus:outline-none focus:ring-2 focus:ring-[#1C1917] dark:focus:ring-[#F5F5F0]"
+                  className={`w-full px-3.5 py-2.5 text-sm rounded-lg bg-white dark:bg-[#1A1A18] border text-[#1C1917] dark:text-[#F5F5F0] focus:outline-none focus:ring-2 transition-colors disabled:opacity-60 ${
+                    fieldErrors.username
+                      ? 'border-[#DC2626] dark:border-[#EF4444] focus:ring-[#DC2626]'
+                      : 'border-[#D6D3D1] dark:border-[#333330] focus:ring-[#1C1917] dark:focus:ring-[#F5F5F0]'
+                  }`}
                 />
+                {fieldErrors.username && (
+                  <p
+                    id="auth-username-error"
+                    className="mt-1.5 text-xs text-[#B91C1C] dark:text-[#FCA5A5] flex items-center gap-1"
+                  >
+                    <AlertCircle className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                    <span>{fieldErrors.username}</span>
+                  </p>
+                )}
               </div>
 
               <div>
@@ -376,14 +442,27 @@ export function AuthView() {
                     id="auth-password"
                     type={showPassword ? 'text' : 'password'}
                     value={password}
-                    onChange={(e) => setPassword(e.target.value)}
+                    disabled={Boolean(successMessage)}
+                    onChange={(e) => {
+                      setPassword(e.target.value);
+                      if (fieldErrors.password) {
+                        setFieldErrors((prev) => ({ ...prev, password: undefined }));
+                      }
+                      if (error) setError(null);
+                    }}
                     placeholder="Enter password"
                     autoComplete="current-password"
                     autoCapitalize="none"
                     autoCorrect="off"
                     spellCheck={false}
+                    aria-invalid={Boolean(fieldErrors.password)}
+                    aria-describedby={fieldErrors.password ? 'auth-password-error' : undefined}
                     required
-                    className="w-full pl-3.5 pr-10 py-2.5 text-sm rounded-lg bg-white dark:bg-[#1A1A18] border border-[#D6D3D1] dark:border-[#333330] text-[#1C1917] dark:text-[#F5F5F0] focus:outline-none focus:ring-2 focus:ring-[#1C1917] dark:focus:ring-[#F5F5F0]"
+                    className={`w-full pl-3.5 pr-10 py-2.5 text-sm rounded-lg bg-white dark:bg-[#1A1A18] border text-[#1C1917] dark:text-[#F5F5F0] focus:outline-none focus:ring-2 transition-colors disabled:opacity-60 ${
+                      fieldErrors.password
+                        ? 'border-[#DC2626] dark:border-[#EF4444] focus:ring-[#DC2626]'
+                        : 'border-[#D6D3D1] dark:border-[#333330] focus:ring-[#1C1917] dark:focus:ring-[#F5F5F0]'
+                    }`}
                   />
                   <button
                     type="button"
@@ -399,18 +478,54 @@ export function AuthView() {
                     )}
                   </button>
                 </div>
+                {fieldErrors.password && (
+                  <p
+                    id="auth-password-error"
+                    className="mt-1.5 text-xs text-[#B91C1C] dark:text-[#FCA5A5] flex items-center gap-1"
+                  >
+                    <AlertCircle className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                    <span>{fieldErrors.password}</span>
+                  </p>
+                )}
               </div>
 
               {error && (
                 <div
                   role="alert"
-                  className="p-3 rounded-lg bg-[#FEF2F2] dark:bg-[#2B1717] border border-[#FECACA] dark:border-[#5C2626] text-xs text-[#B91C1C] dark:text-[#FCA5A5]"
+                  className="p-3 rounded-lg bg-[#FEF2F2] dark:bg-[#2B1717] border border-[#FECACA] dark:border-[#5C2626] text-xs text-[#B91C1C] dark:text-[#FCA5A5] flex items-start gap-2"
                 >
-                  {error}
+                  <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" aria-hidden="true" />
+                  <span>{error}</span>
                 </div>
               )}
 
-              {info && (
+              {successMessage && (
+                <div
+                  role="status"
+                  data-testid="login-success-banner"
+                  className="p-3.5 rounded-lg bg-[#F0FDF4] dark:bg-[#122619] border border-[#BBF7D0] dark:border-[#1E4D2B] text-xs text-[#15803D] dark:text-[#86EFAC] space-y-2.5"
+                >
+                  <div className="flex items-start gap-2">
+                    <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5" aria-hidden="true" />
+                    <span className="font-medium leading-relaxed">{successMessage}</span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (unlockTimerRef.current !== null) {
+                        window.clearTimeout(unlockTimerRef.current);
+                      }
+                      completeDeferredSignIn();
+                    }}
+                    className="inline-flex items-center gap-1.5 font-medium underline underline-offset-2 hover:opacity-80"
+                  >
+                    <span>Continue to Dashboard</span>
+                    <ArrowRight className="w-3.5 h-3.5" aria-hidden="true" />
+                  </button>
+                </div>
+              )}
+
+              {info && !successMessage && (
                 <div className="p-3 rounded-lg bg-[#F0FDF4] dark:bg-[#122619] border border-[#BBF7D0] dark:border-[#1E4D2B] text-xs text-[#15803D] dark:text-[#86EFAC]">
                   {info}
                 </div>
@@ -418,11 +533,20 @@ export function AuthView() {
 
               <button
                 type="submit"
-                disabled={submitting}
+                disabled={submitting || Boolean(successMessage)}
                 className="w-full py-2.5 px-4 rounded-lg bg-[#1C1917] dark:bg-[#F5F5F0] text-white dark:text-[#111110] text-sm font-medium hover:bg-[#292524] dark:hover:bg-[#E7E5E0] transition-colors flex items-center justify-center gap-2 disabled:opacity-60"
               >
-                <Lock className="w-4 h-4" aria-hidden="true" />
-                <span>{submitting ? 'Verifying...' : 'Unlock Ledger'}</span>
+                {successMessage ? (
+                  <>
+                    <CheckCircle2 className="w-4 h-4" aria-hidden="true" />
+                    <span>Signed In</span>
+                  </>
+                ) : (
+                  <>
+                    <Lock className="w-4 h-4" aria-hidden="true" />
+                    <span>{submitting ? 'Verifying...' : 'Unlock Ledger'}</span>
+                  </>
+                )}
               </button>
 
               <p className="text-xs text-center text-[#78716C] dark:text-[#A8A29E] pt-1">
