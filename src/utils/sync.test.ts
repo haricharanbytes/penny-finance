@@ -11,24 +11,17 @@ import {
   markSalaryReceivedTx,
   recordRecurringForMonthTx,
   upsertSalaryRecordTx,
-} from '../../server/salaryEngine';
+} from '../engines/salaryEngine';
 import {
   createLoanTx,
   manualFundsCorrectionTx,
   recordLoanPaymentTx,
-} from '../../server/loanEngine';
-import type { DatabaseState } from '../../server/store';
+  type WorkspaceDraftState,
+} from '../engines/loanEngine';
 
-function makeDb(): DatabaseState {
+function makeDb(): WorkspaceDraftState {
   return {
-    owner: null,
-    users: [],
-    sessions: [],
     workspace: createEmptyWorkspace('Personal Ledger', ''),
-    revision: 0,
-    updatedAt: '',
-    appliedMutationIds: [],
-    userWorkspaces: {},
   };
 }
 

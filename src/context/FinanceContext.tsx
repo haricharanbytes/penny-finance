@@ -60,7 +60,8 @@ import {
   manualFundsCorrectionTx,
   recordLoanPaymentTx,
   updateLoanTx,
-} from '../../server/loanEngine';
+  type WorkspaceDraftState,
+} from '../engines/loanEngine';
 import {
   deleteSalaryRecordTx,
   markSalaryReceivedTx,
@@ -68,8 +69,7 @@ import {
   SalaryTransactionError,
   saveSalaryConfigTx,
   upsertSalaryRecordTx,
-} from '../../server/salaryEngine';
-import type { DatabaseState } from '../../server/store';
+} from '../engines/salaryEngine';
 
 export interface LoanActionResult {
   ok: boolean;
@@ -400,21 +400,14 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
   );
 
   const runLocalEngine = useCallback(
-    <T,>(mutator: (draft: DatabaseState) => T): T => {
+    <T,>(mutator: (draft: WorkspaceDraftState) => T): T => {
       const ownerKey = ownerUsernameRef.current;
       const meta = ownerKey ? getLocalAccountMetadata(ownerKey) : null;
       const baseWs =
         workspaceRef.current ??
         createEmptyWorkspace(meta?.displayName || ownerKey || 'Personal Ledger', '');
-      const draft: DatabaseState = {
-        owner: null,
-        users: [],
-        sessions: [],
+      const draft: WorkspaceDraftState = {
         workspace: structuredClone(baseWs),
-        revision: Math.max(0, revisionRef.current),
-        updatedAt: new Date().toISOString(),
-        appliedMutationIds: [],
-        userWorkspaces: {},
       };
       const result = mutator(draft);
       const nextWs: WorkspaceData = {

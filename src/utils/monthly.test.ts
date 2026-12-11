@@ -9,20 +9,16 @@ import {
   recordRecurringForMonthTx,
   saveSalaryConfigTx,
   upsertSalaryRecordTx,
-} from '../../server/salaryEngine';
-import { createLoanTx, recordLoanPaymentTx } from '../../server/loanEngine';
-import type { DatabaseState } from '../../server/store';
+} from '../engines/salaryEngine';
+import {
+  createLoanTx,
+  recordLoanPaymentTx,
+  type WorkspaceDraftState,
+} from '../engines/loanEngine';
 
-function makeFreshDb(): DatabaseState {
+function makeFreshDb(): WorkspaceDraftState {
   return {
-    owner: null,
-    users: [],
-    sessions: [],
     workspace: createEmptyWorkspace('Personal Ledger', ''),
-    revision: 0,
-    updatedAt: '',
-    appliedMutationIds: [],
-    userWorkspaces: {},
   };
 }
 
