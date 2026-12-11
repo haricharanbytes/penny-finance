@@ -14,30 +14,58 @@ export interface StoredOwnerCredential {
   rotatedByOwner?: boolean;
 }
 
+export interface StoredUserAccount {
+  id: string;
+  username: string;
+  displayName: string;
+  salt: string;
+  passwordHash: string;
+  recoveryQuestion?: string;
+  recoveryAnswerSalt?: string;
+  recoveryAnswerHash?: string;
+  recoveryCodeSalt?: string;
+  recoveryCodeHash?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
 export interface StoredSession {
   tokenHash: string;
   username: string;
   expiresAt: number;
 }
 
-export interface DatabaseState {
-  owner: StoredOwnerCredential | null;
-  sessions: StoredSession[];
+export interface UserWorkspaceSlot {
   workspace: WorkspaceData;
   revision: number;
   updatedAt: string;
   appliedMutationIds: string[];
 }
 
+export interface DatabaseState {
+  owner: StoredOwnerCredential | null;
+  users: StoredUserAccount[];
+  sessions: StoredSession[];
+  // Primary/default workspace (used for legacy 'charan' account & unit tests)
+  workspace: WorkspaceData;
+  revision: number;
+  updatedAt: string;
+  appliedMutationIds: string[];
+  // Per-user isolated workspaces keyed by lowercase username
+  userWorkspaces: Record<string, UserWorkspaceSlot>;
+}
+
 export interface WorkspaceUpdateEvent {
   revision: number;
   updatedAt: string;
   clientId?: string;
+  username?: string;
 }
 
 type WorkspaceUpdateListener = (event: WorkspaceUpdateEvent) => void;
 
 const MAX_MUTATION_HISTORY = 250;
+const PRIMARY_OWNER_KEY = 'charan';
 const updateListeners = new Set<WorkspaceUpdateListener>();
 
 let resolvedFallbackDir: string | null = null;
@@ -85,14 +113,25 @@ function ensureConfinement(dataDir: string, targetPath: string): void {
   }
 }
 
+function normalizeUserKey(username?: string): string {
+  const clean = (username ?? '').trim().toLowerCase();
+  return clean || PRIMARY_OWNER_KEY;
+}
+
+function usesPrimaryWorkspaceSlot(username?: string): boolean {
+  return normalizeUserKey(username) === PRIMARY_OWNER_KEY;
+}
+
 function createInitialDb(): DatabaseState {
   return {
     owner: null,
+    users: [],
     sessions: [],
     workspace: createEmptyWorkspace('Personal Ledger', ''),
     revision: 0,
     updatedAt: new Date().toISOString(),
     appliedMutationIds: [],
+    userWorkspaces: {},
   };
 }
 
@@ -132,6 +171,53 @@ export function resetDbCacheForTests(): void {
   cachedStatSig = null;
 }
 
+function sanitizeUserWorkspaces(
+  raw: unknown
+): Record<string, UserWorkspaceSlot> {
+  const out: Record<string, UserWorkspaceSlot> = {};
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return out;
+  }
+  for (const [key, value] of Object.entries(raw as Record<string, unknown>)) {
+    if (!value || typeof value !== 'object') continue;
+    const slot = value as Partial<UserWorkspaceSlot>;
+    const validWs = validateWorkspaceImport(slot.workspace);
+    if (!validWs) continue;
+    out[key.toLowerCase()] = {
+      workspace: validWs,
+      revision:
+        typeof slot.revision === 'number' && Number.isInteger(slot.revision) && slot.revision >= 0
+          ? slot.revision
+          : 0,
+      updatedAt:
+        typeof slot.updatedAt === 'string' && slot.updatedAt.length > 0
+          ? slot.updatedAt
+          : new Date().toISOString(),
+      appliedMutationIds: Array.isArray(slot.appliedMutationIds)
+        ? slot.appliedMutationIds
+            .filter((id): id is string => typeof id === 'string')
+            .slice(-MAX_MUTATION_HISTORY)
+        : [],
+    };
+  }
+  return out;
+}
+
+function sanitizeUsers(raw: unknown): StoredUserAccount[] {
+  if (!Array.isArray(raw)) return [];
+  return raw.filter((item): item is StoredUserAccount => {
+    if (!item || typeof item !== 'object') return false;
+    const u = item as Partial<StoredUserAccount>;
+    return (
+      typeof u.id === 'string' &&
+      typeof u.username === 'string' &&
+      u.username.trim().length > 0 &&
+      typeof u.salt === 'string' &&
+      typeof u.passwordHash === 'string'
+    );
+  });
+}
+
 export function readDb(): DatabaseState {
   const { dataDir, dbFile } = getStoragePaths();
   ensureConfinement(dataDir, dbFile);
@@ -156,16 +242,20 @@ export function readDb(): DatabaseState {
             ? parsed.updatedAt
             : new Date().toISOString();
         const appliedMutationIds = Array.isArray(parsed.appliedMutationIds)
-          ? parsed.appliedMutationIds.filter((id): id is string => typeof id === 'string').slice(-MAX_MUTATION_HISTORY)
+          ? parsed.appliedMutationIds
+              .filter((id): id is string => typeof id === 'string')
+              .slice(-MAX_MUTATION_HISTORY)
           : [];
 
         cachedDb = {
           owner: parsed.owner ?? null,
+          users: sanitizeUsers(parsed.users),
           sessions: Array.isArray(parsed.sessions) ? parsed.sessions : [],
           workspace: validWs,
           revision,
           updatedAt,
           appliedMutationIds,
+          userWorkspaces: sanitizeUserWorkspaces(parsed.userWorkspaces),
         };
         cachedFilePath = dbFile;
         cachedStatSig = diskSig;
@@ -234,6 +324,34 @@ export function pruneExpiredSessions(state: DatabaseState): void {
   }
 }
 
+export function getUserWorkspaceSlot(
+  db: DatabaseState,
+  username?: string,
+  displayName?: string
+): UserWorkspaceSlot {
+  if (usesPrimaryWorkspaceSlot(username)) {
+    return {
+      workspace: db.workspace,
+      revision: db.revision,
+      updatedAt: db.updatedAt,
+      appliedMutationIds: db.appliedMutationIds,
+    };
+  }
+  const key = normalizeUserKey(username);
+  const existing = db.userWorkspaces[key];
+  if (existing) {
+    return existing;
+  }
+  const created: UserWorkspaceSlot = {
+    workspace: createEmptyWorkspace(displayName || username || 'Personal Ledger', ''),
+    revision: 0,
+    updatedAt: new Date().toISOString(),
+    appliedMutationIds: [],
+  };
+  db.userWorkspaces[key] = created;
+  return created;
+}
+
 /**
  * Executes a multi-step financial mutation atomically against a deep copy of the
  * database. If any validation or consistency check throws, the live state and
@@ -250,6 +368,7 @@ export function runDbTransaction<T>(mutator: (draft: DatabaseState) => T): T {
 export interface WorkspaceTransactionOptions {
   clientId?: string;
   mutationId?: string;
+  username?: string;
 }
 
 export interface WorkspaceTransactionOutcome<T> {
@@ -261,60 +380,110 @@ export interface WorkspaceTransactionOutcome<T> {
 }
 
 /**
- * Executes an atomic workspace mutation with monotonic revision tracking,
- * idempotent mutationId deduplication, durable disk commit, and real-time
- * cross-device broadcast to all connected sessions.
+ * Executes an atomic workspace mutation scoped to the authenticated user's
+ * isolated workspace with monotonic revision tracking, idempotent mutationId
+ * deduplication, durable disk commit, and real-time cross-device broadcast.
  */
 export function runWorkspaceTransaction<T>(
   mutator: (draft: DatabaseState) => T,
   options: WorkspaceTransactionOptions = {}
 ): WorkspaceTransactionOutcome<T> {
   const current = readDb();
+  const userKey = normalizeUserKey(options.username);
+  const isPrimary = usesPrimaryWorkspaceSlot(options.username);
+
   const cleanMutationId =
     typeof options.mutationId === 'string' && options.mutationId.trim().length > 0
       ? options.mutationId.trim().slice(0, 120)
       : undefined;
 
-  if (cleanMutationId && current.appliedMutationIds.includes(cleanMutationId)) {
+  const existingSlot = isPrimary
+    ? {
+        workspace: current.workspace,
+        revision: current.revision,
+        updatedAt: current.updatedAt,
+        appliedMutationIds: current.appliedMutationIds,
+      }
+    : current.userWorkspaces[userKey];
+
+  if (cleanMutationId && existingSlot && existingSlot.appliedMutationIds.includes(cleanMutationId)) {
     return {
       result: undefined as unknown as T,
-      revision: current.revision,
-      updatedAt: current.updatedAt,
-      workspace: current.workspace,
+      revision: existingSlot.revision,
+      updatedAt: existingSlot.updatedAt,
+      workspace: existingSlot.workspace,
       duplicate: true,
     };
   }
 
   const draft = structuredClone(current);
+  const savedPrimarySlot = isPrimary
+    ? null
+    : {
+        workspace: draft.workspace,
+        revision: draft.revision,
+        updatedAt: draft.updatedAt,
+        appliedMutationIds: draft.appliedMutationIds,
+      };
+
+  // Temporarily project the authenticated user's workspace onto draft.workspace so all
+  // transactional engines (workspaceEngine, loanEngine, salaryEngine) operate transparently.
+  if (!isPrimary) {
+    const account = draft.users.find((u) => u.username.toLowerCase() === userKey);
+    const slot = getUserWorkspaceSlot(draft, userKey, account?.displayName);
+    draft.workspace = slot.workspace;
+    draft.revision = slot.revision;
+    draft.updatedAt = slot.updatedAt;
+    draft.appliedMutationIds = slot.appliedMutationIds;
+  }
+
   const result = mutator(draft);
 
-  draft.workspace = {
+  const normalizedWorkspace: WorkspaceData = {
     ...draft.workspace,
     settings: {
       ...draft.workspace.settings,
       currency: 'INR',
     },
   };
-  draft.revision = (Number.isInteger(draft.revision) ? draft.revision : 0) + 1;
-  draft.updatedAt = new Date().toISOString();
+  const nextRevision = (Number.isInteger(draft.revision) ? draft.revision : 0) + 1;
+  const nextUpdatedAt = new Date().toISOString();
+  const nextAppliedIds = cleanMutationId
+    ? [...draft.appliedMutationIds, cleanMutationId].slice(-MAX_MUTATION_HISTORY)
+    : draft.appliedMutationIds;
 
-  if (cleanMutationId) {
-    draft.appliedMutationIds = [...draft.appliedMutationIds, cleanMutationId].slice(-MAX_MUTATION_HISTORY);
+  if (isPrimary) {
+    draft.workspace = normalizedWorkspace;
+    draft.revision = nextRevision;
+    draft.updatedAt = nextUpdatedAt;
+    draft.appliedMutationIds = nextAppliedIds;
+  } else if (savedPrimarySlot) {
+    draft.userWorkspaces[userKey] = {
+      workspace: normalizedWorkspace,
+      revision: nextRevision,
+      updatedAt: nextUpdatedAt,
+      appliedMutationIds: nextAppliedIds,
+    };
+    draft.workspace = savedPrimarySlot.workspace;
+    draft.revision = savedPrimarySlot.revision;
+    draft.updatedAt = savedPrimarySlot.updatedAt;
+    draft.appliedMutationIds = savedPrimarySlot.appliedMutationIds;
   }
 
   writeDb(draft);
 
   notifyWorkspaceUpdated({
-    revision: draft.revision,
-    updatedAt: draft.updatedAt,
+    revision: nextRevision,
+    updatedAt: nextUpdatedAt,
     clientId: options.clientId,
+    username: userKey,
   });
 
   return {
     result,
-    revision: draft.revision,
-    updatedAt: draft.updatedAt,
-    workspace: draft.workspace,
+    revision: nextRevision,
+    updatedAt: nextUpdatedAt,
+    workspace: normalizedWorkspace,
     duplicate: false,
   };
 }

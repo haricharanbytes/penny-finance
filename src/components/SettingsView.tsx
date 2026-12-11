@@ -19,6 +19,7 @@ export function SettingsView() {
     importWorkspace,
     clearAllWorkspaceData,
     changePassword,
+    updateRecoverySettings,
     signOut,
     syncNow,
   } = useFinance();
@@ -41,10 +42,17 @@ export function SettingsView() {
   const [editingCatId, setEditingCatId] = useState<string | null>(null);
   const [editingCatName, setEditingCatName] = useState('');
 
-  // Password change
+  // Password change & Account Recovery
   const [currentPw, setCurrentPw] = useState('');
   const [newPw, setNewPw] = useState('');
   const [pwSubmitting, setPwSubmitting] = useState(false);
+  const [recCurrentPw, setRecCurrentPw] = useState('');
+  const [recQuestion, setRecQuestion] = useState(
+    authStatus?.recoveryQuestion || 'What city were you born in?'
+  );
+  const [recAnswer, setRecAnswer] = useState('');
+  const [recSubmitting, setRecSubmitting] = useState(false);
+  const [generatedRecCode, setGeneratedRecCode] = useState<string | null>(null);
   const [syncing, setSyncing] = useState(false);
   const [confirmClear, setConfirmClear] = useState(false);
   const [showTransferPanel, setShowTransferPanel] = useState(false);
@@ -194,6 +202,33 @@ export function SettingsView() {
     setCurrentPw('');
     setNewPw('');
     showNotice('Password updated and hashed securely on the server.');
+  };
+
+  const handleRecoveryUpdate = async (e: React.FormEvent, regenerateOnly = false) => {
+    e.preventDefault();
+    setErrorMsg(null);
+    setRecSubmitting(true);
+    const res = await updateRecoverySettings({
+      currentPassword: recCurrentPw,
+      recoveryQuestion: regenerateOnly ? undefined : recQuestion.trim(),
+      recoveryAnswer: regenerateOnly ? undefined : recAnswer.trim(),
+      regenerateRecoveryCode: regenerateOnly,
+    });
+    setRecSubmitting(false);
+    if (!res.ok) {
+      setErrorMsg(res.error ?? 'Failed to update recovery settings.');
+      return;
+    }
+    setRecCurrentPw('');
+    setRecAnswer('');
+    if (res.recoveryCode) {
+      setGeneratedRecCode(res.recoveryCode);
+    }
+    showNotice(
+      regenerateOnly
+        ? 'Generated a new Recovery Code. Save it in a safe place.'
+        : 'Account recovery settings saved securely.'
+    );
   };
 
   const customCategories = workspace.categories.filter((c) => c.isCustom);
@@ -591,6 +626,116 @@ export function SettingsView() {
             >
               {pwSubmitting ? 'Updating...' : 'Update Password'}
             </button>
+          </form>
+        )}
+
+        {!authStatus.usesEnvCredentials && (
+          <form
+            onSubmit={(e) => void handleRecoveryUpdate(e, false)}
+            className="pt-4 border-t border-[#ECEAE4] dark:border-[#262623] space-y-3"
+          >
+            <div>
+              <p className="text-sm font-medium text-[#1C1917] dark:text-[#F5F5F0]">
+                Account Recovery (Forgot Password Protection)
+              </p>
+              <p className="text-xs text-[#78716C] dark:text-[#A8A29E] mt-0.5">
+                {authStatus.hasRecoverySetup
+                  ? 'Recovery is active on this account. You can update your security question or generate a new backup recovery code below.'
+                  : 'Set a security question and backup recovery code so you can reset your password anytime if forgotten.'}
+              </p>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+              <div>
+                <label
+                  htmlFor="rec-curr-pw"
+                  className="block text-xs font-medium text-[#57534E] dark:text-[#A8A29E] mb-1"
+                >
+                  Current Password
+                </label>
+                <input
+                  id="rec-curr-pw"
+                  type="password"
+                  autoComplete="current-password"
+                  required
+                  value={recCurrentPw}
+                  onChange={(e) => setRecCurrentPw(e.target.value)}
+                  placeholder="Verify current password"
+                  className="w-full px-3 py-2 text-sm rounded-lg bg-[#FAF9F6] dark:bg-[#141413] border border-[#D6D3D1] dark:border-[#333330] text-[#1C1917] dark:text-[#F5F5F0]"
+                />
+              </div>
+              <div>
+                <label
+                  htmlFor="rec-question"
+                  className="block text-xs font-medium text-[#57534E] dark:text-[#A8A29E] mb-1"
+                >
+                  Security Question
+                </label>
+                <input
+                  id="rec-question"
+                  type="text"
+                  value={recQuestion}
+                  onChange={(e) => setRecQuestion(e.target.value)}
+                  placeholder="e.g., What city were you born in?"
+                  className="w-full px-3 py-2 text-sm rounded-lg bg-[#FAF9F6] dark:bg-[#141413] border border-[#D6D3D1] dark:border-[#333330] text-[#1C1917] dark:text-[#F5F5F0]"
+                />
+              </div>
+              <div>
+                <label
+                  htmlFor="rec-answer"
+                  className="block text-xs font-medium text-[#57534E] dark:text-[#A8A29E] mb-1"
+                >
+                  Recovery Answer
+                </label>
+                <input
+                  id="rec-answer"
+                  type="text"
+                  autoComplete="off"
+                  value={recAnswer}
+                  onChange={(e) => setRecAnswer(e.target.value)}
+                  placeholder="Enter new answer"
+                  className="w-full px-3 py-2 text-sm rounded-lg bg-[#FAF9F6] dark:bg-[#141413] border border-[#D6D3D1] dark:border-[#333330] text-[#1C1917] dark:text-[#F5F5F0]"
+                />
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2.5">
+              <button
+                type="submit"
+                disabled={recSubmitting}
+                className="px-4 py-2 text-xs font-medium rounded-lg bg-[#1C1917] dark:bg-[#F5F5F0] text-white dark:text-[#111110] hover:bg-[#292524] dark:hover:bg-[#E7E5E0] disabled:opacity-50"
+              >
+                {recSubmitting ? 'Saving...' : 'Save Recovery Question'}
+              </button>
+              <button
+                type="button"
+                disabled={recSubmitting || !recCurrentPw}
+                onClick={(e) => void handleRecoveryUpdate(e, true)}
+                className="px-4 py-2 text-xs font-medium rounded-lg border border-[#D6D3D1] dark:border-[#333330] text-[#1C1917] dark:text-[#F5F5F0] hover:bg-[#F5F5F4] dark:hover:bg-[#242420] disabled:opacity-50"
+              >
+                Generate New Recovery Code
+              </button>
+            </div>
+
+            {generatedRecCode && (
+              <div className="p-3 rounded-lg bg-[#F0FDF4] dark:bg-[#122619] border border-[#BBF7D0] dark:border-[#1E4D2B] flex flex-wrap items-center justify-between gap-2">
+                <div className="text-xs text-[#15803D] dark:text-[#86EFAC]">
+                  <span className="font-medium">New Recovery Code (save now): </span>
+                  <code className="font-mono font-semibold select-all">{generatedRecCode}</code>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    void navigator.clipboard?.writeText(generatedRecCode);
+                    showNotice('Recovery code copied to clipboard.');
+                  }}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded text-xs font-medium bg-white dark:bg-[#1A2E20] border border-[#BBF7D0] dark:border-[#245A34] text-[#15803D] dark:text-[#86EFAC]"
+                >
+                  <Copy className="w-3 h-3" aria-hidden="true" />
+                  Copy
+                </button>
+              </div>
+            )}
           </form>
         )}
       </section>

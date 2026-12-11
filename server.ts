@@ -1,30 +1,32 @@
 import 'dotenv/config';
-import crypto from 'crypto';
 import express from 'express';
 import path from 'path';
 import {
+  changeUserPassword,
   checkLoginRateLimit,
   clearSessionCookie,
   createSession,
   extractSessionToken,
+  getAccountMetadata,
   getAuthenticatedSession,
-  getConfiguredOwnerHash,
+  getRecoveryOptionsForUsername,
   hasConfiguredCredentials,
-  hashPasswordScrypt,
+  recordLoginFailure,
+  registerUserAccount,
   requireAuth,
   requireCsrfHeader,
   resetLoginRateLimit,
-  revokeAllSessions,
+  resetUserPassword,
   revokeSession,
   setSessionCookie,
+  updateUserRecoverySettings,
   verifyOwnerLogin,
-  verifyPasswordScrypt,
 } from './server/auth.ts';
 import {
+  getUserWorkspaceSlot,
   readDb,
   runWorkspaceTransaction,
   subscribeWorkspaceUpdates,
-  writeDb,
 } from './server/store.ts';
 import {
   applyWorkspaceMutation,
@@ -68,66 +70,97 @@ async function startServer() {
 
   app.use(express.json({ limit: '2mb' }));
 
-  // ── Authentication Routes ───────────────────────────────────────────────
+  const extractClientId = (req: express.Request): string | undefined => {
+    const raw = req.headers['x-alder-client-id'];
+    if (typeof raw === 'string' && raw.trim().length > 0) {
+      return raw.trim().slice(0, 80);
+    }
+    return undefined;
+  };
+
+  const extractAuthUser = (req: express.Request): string => {
+    const u = (req as express.Request & { authUser?: string }).authUser;
+    return typeof u === 'string' && u.trim().length > 0 ? u.trim() : 'charan';
+  };
+
+  // ── Authentication & Account Management Routes ──────────────────────────
 
   app.get('/api/auth/status', (req, res) => {
     const { configured, usesEnvCredentials } = hasConfiguredCredentials();
     const session = getAuthenticatedSession(req);
+    const meta = session ? getAccountMetadata(session.username) : null;
     res.json({
       authenticated: Boolean(session),
       needsSetup: !configured,
       usesEnvCredentials,
-      username: session?.username,
+      username: meta?.username,
+      displayName: meta?.displayName,
+      hasRecoverySetup: meta?.hasRecoverySetup,
+      recoveryQuestion: meta?.recoveryQuestion,
     });
   });
 
-  // One-time private owner setup (permanently locked once claimed or env credentials exist)
-  app.post('/api/auth/setup', requireCsrfHeader, (req, res) => {
-    const { configured } = hasConfiguredCredentials();
-    if (configured) {
-      res.status(403).json({ error: 'Owner credentials are already configured.' });
-      return;
-    }
-
-    const username = typeof req.body?.username === 'string' ? req.body.username.trim() : '';
-    const password = typeof req.body?.password === 'string' ? req.body.password : '';
-    const displayName =
-      typeof req.body?.displayName === 'string' && req.body.displayName.trim().length >= 2
-        ? req.body.displayName.trim().slice(0, 80)
-        : username;
-
-    if (username.length < 3 || username.length > 50 || !/^[a-zA-Z0-9._@-]+$/.test(username)) {
-      res.status(400).json({
-        error: 'Username must be 3–50 characters (letters, numbers, dot, underscore, hyphen, or @).',
+  // Create a new user account with salted scrypt password + recovery question & one-time recovery code
+  app.post('/api/auth/register', requireCsrfHeader, (req, res) => {
+    const ip = req.ip || 'local';
+    const rate = checkLoginRateLimit(ip);
+    if (!rate.allowed) {
+      res.status(429).json({
+        error: `Too many attempts. Try again in ${Math.ceil(rate.retryAfterSec / 60)} minute(s).`,
       });
       return;
     }
-    if (password.length < 8 || password.length > 128) {
-      res.status(400).json({ error: 'Password must be between 8 and 128 characters.' });
+
+    const result = registerUserAccount({
+      username: req.body?.username,
+      password: req.body?.password,
+      displayName: req.body?.displayName,
+      recoveryQuestion: req.body?.recoveryQuestion,
+      recoveryAnswer: req.body?.recoveryAnswer,
+    });
+
+    if (!result.ok || !result.username) {
+      recordLoginFailure(ip);
+      res.status(result.status ?? 400).json({ error: result.error ?? 'Unable to create account.' });
       return;
     }
 
-    const db = readDb();
-    const salt = crypto.randomBytes(16).toString('hex');
-    const passwordHash = hashPasswordScrypt(password, salt);
-    const nowIso = new Date().toISOString();
+    resetLoginRateLimit(ip);
+    const token = createSession(result.username);
+    setSessionCookie(req, res, token);
+    const meta = getAccountMetadata(result.username);
+    res.status(201).json({
+      authenticated: true,
+      username: result.username,
+      displayName: result.displayName,
+      token,
+      recoveryCode: result.recoveryCode,
+      hasRecoverySetup: meta.hasRecoverySetup,
+      recoveryQuestion: meta.recoveryQuestion,
+    });
+  });
 
-    db.owner = {
-      username,
-      salt,
-      passwordHash,
-      createdAt: nowIso,
-      updatedAt: nowIso,
-    };
-    db.workspace = createEmptyWorkspace(displayName, '');
-    writeDb(db);
-
-    const token = createSession(username);
+  // Legacy setup alias routes cleanly to account registration
+  app.post('/api/auth/setup', requireCsrfHeader, (req, res) => {
+    const result = registerUserAccount({
+      username: req.body?.username,
+      password: req.body?.password,
+      displayName: req.body?.displayName,
+      recoveryQuestion: req.body?.recoveryQuestion,
+      recoveryAnswer: req.body?.recoveryAnswer,
+    });
+    if (!result.ok || !result.username) {
+      res.status(result.status ?? 400).json({ error: result.error ?? 'Unable to create account.' });
+      return;
+    }
+    const token = createSession(result.username);
     setSessionCookie(req, res, token);
     res.status(201).json({
       authenticated: true,
-      username,
+      username: result.username,
+      displayName: result.displayName,
       token,
+      recoveryCode: result.recoveryCode,
     });
   });
 
@@ -141,17 +174,12 @@ async function startServer() {
       return;
     }
 
-    const { configured } = hasConfiguredCredentials();
-    if (!configured) {
-      res.status(409).json({ error: 'Initial owner setup is required before signing in.' });
-      return;
-    }
-
     const username = typeof req.body?.username === 'string' ? req.body.username : '';
     const password = typeof req.body?.password === 'string' ? req.body.password : '';
 
     const result = verifyOwnerLogin(username, password);
     if (!result.ok || !result.username) {
+      recordLoginFailure(ip);
       res.status(401).json({ error: 'Invalid username or password.' });
       return;
     }
@@ -159,10 +187,58 @@ async function startServer() {
     resetLoginRateLimit(ip);
     const token = createSession(result.username);
     setSessionCookie(req, res, token);
+    const meta = getAccountMetadata(result.username);
     res.json({
       authenticated: true,
       username: result.username,
+      displayName: meta.displayName,
       token,
+      hasRecoverySetup: meta.hasRecoverySetup,
+      recoveryQuestion: meta.recoveryQuestion,
+    });
+  });
+
+  app.post('/api/auth/recovery-options', requireCsrfHeader, (req, res) => {
+    const username = typeof req.body?.username === 'string' ? req.body.username : '';
+    const options = getRecoveryOptionsForUsername(username);
+    res.json(options);
+  });
+
+  app.post('/api/auth/reset-password', requireCsrfHeader, (req, res) => {
+    const ip = req.ip || 'local';
+    const rate = checkLoginRateLimit(ip);
+    if (!rate.allowed) {
+      res.status(429).json({
+        error: `Too many failed attempts. Try again in ${Math.ceil(rate.retryAfterSec / 60)} minute(s).`,
+      });
+      return;
+    }
+
+    const result = resetUserPassword({
+      username: req.body?.username,
+      method: req.body?.method,
+      recoveryAnswer: req.body?.recoveryAnswer,
+      recoveryCode: req.body?.recoveryCode,
+      newPassword: req.body?.newPassword,
+    });
+
+    if (!result.ok || !result.username) {
+      recordLoginFailure(ip);
+      res.status(result.status ?? 400).json({ error: result.error ?? 'Unable to reset password.' });
+      return;
+    }
+
+    resetLoginRateLimit(ip);
+    const token = createSession(result.username);
+    setSessionCookie(req, res, token);
+    const meta = getAccountMetadata(result.username);
+    res.json({
+      authenticated: true,
+      username: result.username,
+      displayName: meta.displayName,
+      token,
+      hasRecoverySetup: meta.hasRecoverySetup,
+      recoveryQuestion: meta.recoveryQuestion,
     });
   });
 
@@ -174,59 +250,49 @@ async function startServer() {
   });
 
   app.post('/api/auth/password', requireCsrfHeader, requireAuth, (req, res) => {
+    const username = extractAuthUser(req);
     const currentPassword =
       typeof req.body?.currentPassword === 'string' ? req.body.currentPassword : '';
     const newPassword = typeof req.body?.newPassword === 'string' ? req.body.newPassword : '';
 
-    if (newPassword.length < 8 || newPassword.length > 128) {
-      res.status(400).json({ error: 'New password must be between 8 and 128 characters.' });
+    const result = changeUserPassword(username, currentPassword, newPassword);
+    if (!result.ok) {
+      res.status(result.status ?? 400).json({ error: result.error ?? 'Failed to update password.' });
       return;
     }
 
-    const db = readDb();
-    const activeOwner =
-      db.owner &&
-      db.owner.rotatedByOwner === true &&
-      db.owner.username.toLowerCase() === getConfiguredOwnerHash().username.toLowerCase()
-        ? db.owner
-        : getConfiguredOwnerHash();
-
-    if (!verifyPasswordScrypt(currentPassword, activeOwner.salt, activeOwner.passwordHash)) {
-      res.status(401).json({ error: 'Current password is incorrect.' });
-      return;
-    }
-
-    const nowIso = new Date().toISOString();
-    const newSalt = crypto.randomBytes(16).toString('hex');
-    const newHash = hashPasswordScrypt(newPassword, newSalt);
-    db.owner = {
-      username: activeOwner.username,
-      salt: newSalt,
-      passwordHash: newHash,
-      createdAt: db.owner?.createdAt ?? nowIso,
-      updatedAt: nowIso,
-      rotatedByOwner: true,
-    };
-    writeDb(db);
-
-    // Revoke all previous sessions and issue a fresh one for current device
-    revokeAllSessions();
-    const freshToken = createSession(db.owner.username);
+    const freshToken = createSession(username);
     setSessionCookie(req, res, freshToken);
     res.json({ ok: true, token: freshToken });
   });
 
-  const extractClientId = (req: express.Request): string | undefined => {
-    const raw = req.headers['x-alder-client-id'];
-    if (typeof raw === 'string' && raw.trim().length > 0) {
-      return raw.trim().slice(0, 80);
+  app.post('/api/auth/recovery-settings', requireCsrfHeader, requireAuth, (req, res) => {
+    const username = extractAuthUser(req);
+    const result = updateUserRecoverySettings(username, {
+      currentPassword: req.body?.currentPassword,
+      recoveryQuestion: req.body?.recoveryQuestion,
+      recoveryAnswer: req.body?.recoveryAnswer,
+      regenerateRecoveryCode: req.body?.regenerateRecoveryCode,
+    });
+
+    if (!result.ok) {
+      res
+        .status(result.status ?? 400)
+        .json({ error: result.error ?? 'Failed to update recovery settings.' });
+      return;
     }
-    return undefined;
-  };
 
-  // ── Real-Time Cross-Device Sync Stream (Authenticated SSE) ──────────────
+    res.json({
+      ok: true,
+      recoveryCode: result.recoveryCode,
+      recoveryQuestion: result.recoveryQuestion,
+      hasRecoverySetup: true,
+    });
+  });
 
-  const MAX_SYNC_STREAMS = 15;
+  // ── Real-Time Cross-Device Sync Stream (Authenticated SSE, Per-User) ───
+
+  const MAX_SYNC_STREAMS = 24;
   const activeSyncStreams = new Set<express.Response>();
 
   app.get('/api/sync/events', requireAuth, (req, res) => {
@@ -234,6 +300,9 @@ async function startServer() {
       res.status(429).json({ error: 'Too many active sync connections.' });
       return;
     }
+
+    const authUser = extractAuthUser(req);
+    const userKey = authUser.toLowerCase();
 
     res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
     res.setHeader('Cache-Control', 'no-cache, no-transform');
@@ -244,16 +313,24 @@ async function startServer() {
     activeSyncStreams.add(res);
 
     const db = readDb();
+    const slot = getUserWorkspaceSlot(db, authUser);
     res.write(
       `event: connected\ndata: ${JSON.stringify({
-        revision: db.revision,
-        updatedAt: db.updatedAt,
+        revision: slot.revision,
+        updatedAt: slot.updatedAt,
       })}\n\n`
     );
 
     const unsubscribe = subscribeWorkspaceUpdates((event) => {
       if (res.writableEnded) return;
-      res.write(`event: workspace_updated\ndata: ${JSON.stringify(event)}\n\n`);
+      if (event.username && event.username.toLowerCase() !== userKey) return;
+      res.write(
+        `event: workspace_updated\ndata: ${JSON.stringify({
+          revision: event.revision,
+          updatedAt: event.updatedAt,
+          clientId: event.clientId,
+        })}\n\n`
+      );
     });
 
     const heartbeat = setInterval(() => {
@@ -268,18 +345,22 @@ async function startServer() {
     });
   });
 
-  // ── Protected Personal Finance Data Routes ──────────────────────────────
+  // ── Protected Personal Finance Data Routes (Per-User Isolated) ──────────
 
-  app.get('/api/workspace', requireAuth, (_req, res) => {
+  app.get('/api/workspace', requireAuth, (req, res) => {
+    const authUser = extractAuthUser(req);
     const db = readDb();
+    const meta = getAccountMetadata(authUser);
+    const slot = getUserWorkspaceSlot(db, authUser, meta.displayName);
     res.json({
-      workspace: db.workspace,
-      revision: db.revision,
-      updatedAt: db.updatedAt,
+      workspace: slot.workspace,
+      revision: slot.revision,
+      updatedAt: slot.updatedAt,
     });
   });
 
   app.post('/api/workspace/mutate', requireCsrfHeader, requireAuth, (req, res) => {
+    const authUser = extractAuthUser(req);
     const op = req.body?.op as WorkspaceMutationOp | undefined;
     const payload =
       req.body?.payload && typeof req.body.payload === 'object'
@@ -298,7 +379,7 @@ async function startServer() {
     try {
       const outcome = runWorkspaceTransaction(
         (draft) => applyWorkspaceMutation(draft, op, payload),
-        { clientId, mutationId }
+        { clientId, mutationId, username: authUser }
       );
       res.json({
         workspace: outcome.workspace,
@@ -316,6 +397,7 @@ async function startServer() {
   });
 
   app.put('/api/workspace', requireCsrfHeader, requireAuth, (req, res) => {
+    const authUser = extractAuthUser(req);
     const validated = validateWorkspaceImport(req.body?.workspace);
     if (!validated) {
       res.status(400).json({ error: 'Invalid workspace payload.' });
@@ -330,12 +412,13 @@ async function startServer() {
     const clientId = extractClientId(req);
 
     const current = readDb();
-    if (!force && baseRevision !== undefined && baseRevision !== current.revision) {
+    const currentSlot = getUserWorkspaceSlot(current, authUser);
+    if (!force && baseRevision !== undefined && baseRevision !== currentSlot.revision) {
       res.status(409).json({
         error: 'Workspace was updated on another device. Synced latest data.',
-        workspace: current.workspace,
-        revision: current.revision,
-        updatedAt: current.updatedAt,
+        workspace: currentSlot.workspace,
+        revision: currentSlot.revision,
+        updatedAt: currentSlot.updatedAt,
       });
       return;
     }
@@ -350,7 +433,7 @@ async function startServer() {
           },
         };
       },
-      { clientId }
+      { clientId, username: authUser }
     );
 
     res.json({
@@ -361,14 +444,16 @@ async function startServer() {
   });
 
   app.post('/api/workspace/clear', requireCsrfHeader, requireAuth, (req, res) => {
+    const authUser = extractAuthUser(req);
     const clientId = extractClientId(req);
+    const meta = getAccountMetadata(authUser);
     const outcome = runWorkspaceTransaction(
       (draft) => {
-        const currentName = draft.workspace.profile.name || draft.owner?.username || 'Personal Ledger';
+        const currentName = draft.workspace.profile.name || meta.displayName || 'Personal Ledger';
         const currentEmail = draft.workspace.profile.email || '';
         draft.workspace = createEmptyWorkspace(currentName, currentEmail);
       },
-      { clientId }
+      { clientId, username: authUser }
     );
     res.json({
       workspace: outcome.workspace,
@@ -391,7 +476,7 @@ async function startServer() {
     try {
       const outcome = runWorkspaceTransaction(
         (draft) => createLoanTx(draft, req.body ?? {}),
-        { clientId: extractClientId(req) }
+        { clientId: extractClientId(req), username: extractAuthUser(req) }
       );
       res.status(201).json({
         loan: outcome.result,
@@ -408,7 +493,7 @@ async function startServer() {
     try {
       const outcome = runWorkspaceTransaction(
         (draft) => manualFundsCorrectionTx(draft, req.body ?? {}),
-        { clientId: extractClientId(req) }
+        { clientId: extractClientId(req), username: extractAuthUser(req) }
       );
       res.status(201).json({
         transaction: outcome.result,
@@ -425,7 +510,7 @@ async function startServer() {
     try {
       const outcome = runWorkspaceTransaction(
         (draft) => updateLoanTx(draft, req.params.id, req.body ?? {}),
-        { clientId: extractClientId(req) }
+        { clientId: extractClientId(req), username: extractAuthUser(req) }
       );
       res.json({
         loan: outcome.result,
@@ -443,7 +528,7 @@ async function startServer() {
       const removeLinked = req.query.keepTransactions !== 'true';
       const outcome = runWorkspaceTransaction(
         (draft) => deleteLoanTx(draft, req.params.id, removeLinked),
-        { clientId: extractClientId(req) }
+        { clientId: extractClientId(req), username: extractAuthUser(req) }
       );
       res.json({
         workspace: outcome.workspace,
@@ -459,7 +544,7 @@ async function startServer() {
     try {
       const outcome = runWorkspaceTransaction(
         (draft) => recordLoanPaymentTx(draft, req.params.id, req.body ?? {}),
-        { clientId: extractClientId(req) }
+        { clientId: extractClientId(req), username: extractAuthUser(req) }
       );
       res.status(201).json({
         loan: outcome.result.loan,
@@ -477,7 +562,7 @@ async function startServer() {
     try {
       const outcome = runWorkspaceTransaction(
         (draft) => deleteLoanPaymentTx(draft, req.params.id, req.params.paymentId),
-        { clientId: extractClientId(req) }
+        { clientId: extractClientId(req), username: extractAuthUser(req) }
       );
       res.json({
         loan: outcome.result,
@@ -494,7 +579,7 @@ async function startServer() {
     try {
       const outcome = runWorkspaceTransaction(
         (draft) => adjustLoanBalanceTx(draft, req.params.id, req.body ?? {}),
-        { clientId: extractClientId(req) }
+        { clientId: extractClientId(req), username: extractAuthUser(req) }
       );
       res.json({
         loan: outcome.result,
@@ -521,7 +606,7 @@ async function startServer() {
     try {
       const outcome = runWorkspaceTransaction(
         (draft) => saveSalaryConfigTx(draft, req.body ?? {}),
-        { clientId: extractClientId(req) }
+        { clientId: extractClientId(req), username: extractAuthUser(req) }
       );
       res.json({
         salaryConfig: outcome.result,
@@ -538,7 +623,7 @@ async function startServer() {
     try {
       const outcome = runWorkspaceTransaction(
         (draft) => upsertSalaryRecordTx(draft, req.body ?? {}),
-        { clientId: extractClientId(req) }
+        { clientId: extractClientId(req), username: extractAuthUser(req) }
       );
       res.status(201).json({
         record: outcome.result,
@@ -555,7 +640,7 @@ async function startServer() {
     try {
       const outcome = runWorkspaceTransaction(
         (draft) => markSalaryReceivedTx(draft, req.params.id, req.body ?? {}),
-        { clientId: extractClientId(req) }
+        { clientId: extractClientId(req), username: extractAuthUser(req) }
       );
       res.json({
         record: outcome.result,
@@ -572,7 +657,7 @@ async function startServer() {
     try {
       const outcome = runWorkspaceTransaction(
         (draft) => deleteSalaryRecordTx(draft, req.params.id),
-        { clientId: extractClientId(req) }
+        { clientId: extractClientId(req), username: extractAuthUser(req) }
       );
       res.json({
         workspace: outcome.workspace,
@@ -588,7 +673,7 @@ async function startServer() {
     try {
       const outcome = runWorkspaceTransaction(
         (draft) => recordRecurringForMonthTx(draft, req.params.id, req.body ?? {}),
-        { clientId: extractClientId(req) }
+        { clientId: extractClientId(req), username: extractAuthUser(req) }
       );
       res.status(201).json({
         transaction: outcome.result,

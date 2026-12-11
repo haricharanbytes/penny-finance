@@ -16,11 +16,13 @@ import type { DatabaseState } from '../../server/store';
 function makeFreshDb(): DatabaseState {
   return {
     owner: null,
+    users: [],
     sessions: [],
     workspace: createEmptyWorkspace('Personal Ledger', ''),
     revision: 0,
     updatedAt: '',
     appliedMutationIds: [],
+    userWorkspaces: {},
   };
 }
 

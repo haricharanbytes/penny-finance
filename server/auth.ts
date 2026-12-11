@@ -1,13 +1,21 @@
 import crypto from 'crypto';
 import type { Request, Response, NextFunction } from 'express';
-import { pruneExpiredSessions, readDb, writeDb } from './store.ts';
+import {
+  getUserWorkspaceSlot,
+  pruneExpiredSessions,
+  readDb,
+  type StoredUserAccount,
+  writeDb,
+} from './store.ts';
+import { createEmptyWorkspace } from '../src/data/seedData.ts';
 
 const SESSION_COOKIE = 'alder_sid';
 const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7 days across devices
 const SESSION_SLIDING_WINDOW_MS = 6 * 24 * 60 * 60 * 1000; // Renew when < 6 days remaining
-const MAX_CONCURRENT_SESSIONS = 12;
+const MAX_CONCURRENT_SESSIONS_PER_USER = 12;
 const RATE_WINDOW_MS = 15 * 60 * 1000; // 15 minutes
-const MAX_LOGIN_ATTEMPTS = 12;
+const MAX_FAILED_ATTEMPTS = 15;
+const RECOVERY_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 
 interface RateEntry {
   count: number;
@@ -16,9 +24,10 @@ interface RateEntry {
 
 const loginRateMap = new Map<string, RateEntry>();
 
-// Pre-hashed single-owner credential (salted scrypt digest only; plaintext password is never stored in code)
+// Pre-hashed default owner credential (salted scrypt digest only; plaintext password is never stored in code)
 const CONFIGURED_OWNER_HASH = {
   username: 'charan',
+  displayName: 'Charan',
   salt: 'a416560054a857c66109793c1fc03959',
   passwordHash:
     'df92293c683a7944c6f4b58243e752f20ad080fcd577c2d6a6a3f1e70e3816244b54ba21a4ffdcada89adfa933d0ad55710e2c82619d930e75f62c564edbcec7',
@@ -26,11 +35,13 @@ const CONFIGURED_OWNER_HASH = {
 
 export function getConfiguredOwnerHash(): {
   username: string;
+  displayName: string;
   salt: string;
   passwordHash: string;
 } {
   return {
     username: CONFIGURED_OWNER_HASH.username,
+    displayName: CONFIGURED_OWNER_HASH.displayName,
     salt: CONFIGURED_OWNER_HASH.salt,
     passwordHash: CONFIGURED_OWNER_HASH.passwordHash,
   };
@@ -64,6 +75,23 @@ export function sha256Hex(value: string): string {
   return crypto.createHash('sha256').update(value).digest('hex');
 }
 
+export function generateRecoveryCode(): string {
+  const bytes = crypto.randomBytes(12);
+  let chars = '';
+  for (let i = 0; i < 12; i += 1) {
+    chars += RECOVERY_ALPHABET[bytes[i] % RECOVERY_ALPHABET.length];
+  }
+  return `ALDER-${chars.slice(0, 4)}-${chars.slice(4, 8)}-${chars.slice(8, 12)}`;
+}
+
+function normalizeRecoveryCode(code: string): string {
+  return code.toUpperCase().replace(/[^A-Z0-9]/g, '');
+}
+
+function normalizeRecoveryAnswer(answer: string): string {
+  return answer.trim().replace(/\s+/g, ' ').toLowerCase();
+}
+
 export function getEnvCredentials(): { username: string; salt: string; passwordHash: string } | null {
   const username = (process.env.OWNER_USERNAME ?? '').trim();
   const password = process.env.OWNER_PASSWORD ?? '';
@@ -91,18 +119,34 @@ export function checkLoginRateLimit(ip: string): { allowed: boolean; retryAfterS
   const now = Date.now();
   const entry = loginRateMap.get(ip);
   if (!entry || entry.resetAt <= now) {
-    loginRateMap.set(ip, { count: 1, resetAt: now + RATE_WINDOW_MS });
+    if (entry) loginRateMap.delete(ip);
     return { allowed: true, retryAfterSec: 0 };
   }
-  if (entry.count >= MAX_LOGIN_ATTEMPTS) {
+  if (entry.count >= MAX_FAILED_ATTEMPTS) {
     return { allowed: false, retryAfterSec: Math.ceil((entry.resetAt - now) / 1000) };
   }
-  entry.count += 1;
   return { allowed: true, retryAfterSec: 0 };
+}
+
+export function recordLoginFailure(ip: string): void {
+  const now = Date.now();
+  const entry = loginRateMap.get(ip);
+  if (!entry || entry.resetAt <= now) {
+    loginRateMap.set(ip, { count: 1, resetAt: now + RATE_WINDOW_MS });
+    return;
+  }
+  entry.count += 1;
 }
 
 export function resetLoginRateLimit(ip: string): void {
   loginRateMap.delete(ip);
+}
+
+function constantTimeEqualsIgnoreCase(a: string, b: string): boolean {
+  const left = Buffer.from(a.toLowerCase(), 'utf8');
+  const right = Buffer.from(b.toLowerCase(), 'utf8');
+  if (left.length !== right.length) return false;
+  return crypto.timingSafeEqual(left, right);
 }
 
 function verifyAgainstCredential(
@@ -110,12 +154,7 @@ function verifyAgainstCredential(
   passwordInput: string,
   cred: { username: string; salt: string; passwordHash: string }
 ): boolean {
-  const userMatch =
-    cleanUser.toLowerCase().length === cred.username.toLowerCase().length &&
-    crypto.timingSafeEqual(
-      Buffer.from(cleanUser.toLowerCase(), 'utf8'),
-      Buffer.from(cred.username.toLowerCase(), 'utf8')
-    );
+  const userMatch = constantTimeEqualsIgnoreCase(cleanUser, cred.username);
   const trimmedPassword = passwordInput.trim();
   const passMatch =
     verifyPasswordScrypt(passwordInput, cred.salt, cred.passwordHash) ||
@@ -125,39 +164,513 @@ function verifyAgainstCredential(
   return userMatch && passMatch;
 }
 
+function findUserAccount(users: StoredUserAccount[], usernameInput: string): StoredUserAccount | undefined {
+  const clean = usernameInput.trim().toLowerCase();
+  if (!clean) return undefined;
+  return users.find((u) => u.username.toLowerCase() === clean);
+}
+
+export function getAccountMetadata(username: string): {
+  username: string;
+  displayName: string;
+  hasRecoverySetup: boolean;
+  recoveryQuestion?: string;
+} {
+  const db = readDb();
+  const user = findUserAccount(db.users, username);
+  if (user) {
+    return {
+      username: user.username,
+      displayName: user.displayName || user.username,
+      hasRecoverySetup: Boolean(user.recoveryAnswerHash || user.recoveryCodeHash),
+      recoveryQuestion: user.recoveryQuestion,
+    };
+  }
+  return {
+    username,
+    displayName:
+      username.toLowerCase() === CONFIGURED_OWNER_HASH.username.toLowerCase()
+        ? CONFIGURED_OWNER_HASH.displayName
+        : username,
+    hasRecoverySetup: false,
+  };
+}
+
+export function validateUsernameInput(raw: unknown): { ok: true; value: string } | { ok: false; error: string } {
+  const username = typeof raw === 'string' ? raw.trim() : '';
+  if (username.length < 3 || username.length > 50 || !/^[a-zA-Z0-9._@-]+$/.test(username)) {
+    return {
+      ok: false,
+      error: 'Username must be 3–50 characters (letters, numbers, dot, underscore, hyphen, or @).',
+    };
+  }
+  return { ok: true, value: username };
+}
+
+export function validatePasswordInput(raw: unknown): { ok: true; value: string } | { ok: false; error: string } {
+  const password = typeof raw === 'string' ? raw : '';
+  if (password.length < 8 || password.length > 128) {
+    return { ok: false, error: 'Password must be between 8 and 128 characters.' };
+  }
+  return { ok: true, value: password };
+}
+
+export interface RegisterAccountResult {
+  ok: boolean;
+  error?: string;
+  status?: number;
+  username?: string;
+  displayName?: string;
+  recoveryCode?: string;
+}
+
+export function registerUserAccount(params: {
+  username: unknown;
+  password: unknown;
+  displayName?: unknown;
+  recoveryQuestion?: unknown;
+  recoveryAnswer?: unknown;
+}): RegisterAccountResult {
+  const userCheck = validateUsernameInput(params.username);
+  if (!userCheck.ok) {
+    return { ok: false, status: 400, error: userCheck.error };
+  }
+  const passCheck = validatePasswordInput(params.password);
+  if (!passCheck.ok) {
+    return { ok: false, status: 400, error: passCheck.error };
+  }
+
+  const username = userCheck.value;
+  const password = passCheck.value;
+  const displayName =
+    typeof params.displayName === 'string' && params.displayName.trim().length >= 2
+      ? params.displayName.trim().slice(0, 80)
+      : username;
+
+  const recoveryQuestion =
+    typeof params.recoveryQuestion === 'string' ? params.recoveryQuestion.trim().slice(0, 160) : '';
+  const recoveryAnswerRaw =
+    typeof params.recoveryAnswer === 'string' ? params.recoveryAnswer.trim().slice(0, 120) : '';
+
+  if (recoveryQuestion && recoveryAnswerRaw.length < 2) {
+    return {
+      ok: false,
+      status: 400,
+      error: 'Please enter a recovery answer (at least 2 characters) for your chosen security question.',
+    };
+  }
+  if (recoveryAnswerRaw && recoveryQuestion.length < 5) {
+    return {
+      ok: false,
+      status: 400,
+      error: 'Please choose or enter a security question (at least 5 characters).',
+    };
+  }
+
+  const db = readDb();
+  const normalizedLower = username.toLowerCase();
+  const existingUser = findUserAccount(db.users, username);
+  const matchesBuiltInOwner = normalizedLower === CONFIGURED_OWNER_HASH.username.toLowerCase();
+  const envCred = getEnvCredentials();
+  const matchesEnv = Boolean(envCred && envCred.username.toLowerCase() === normalizedLower);
+
+  if (existingUser || matchesBuiltInOwner || matchesEnv) {
+    return {
+      ok: false,
+      status: 409,
+      error: 'That username is already registered. Sign in with it or choose a different username.',
+    };
+  }
+
+  const nowIso = new Date().toISOString();
+  const salt = crypto.randomBytes(16).toString('hex');
+  const passwordHash = hashPasswordScrypt(password, salt);
+
+  const recoveryCode = generateRecoveryCode();
+  const recoveryCodeSalt = crypto.randomBytes(16).toString('hex');
+  const recoveryCodeHash = hashPasswordScrypt(normalizeRecoveryCode(recoveryCode), recoveryCodeSalt);
+
+  let recoveryAnswerSalt: string | undefined;
+  let recoveryAnswerHash: string | undefined;
+  if (recoveryQuestion && recoveryAnswerRaw) {
+    recoveryAnswerSalt = crypto.randomBytes(16).toString('hex');
+    recoveryAnswerHash = hashPasswordScrypt(
+      normalizeRecoveryAnswer(recoveryAnswerRaw),
+      recoveryAnswerSalt
+    );
+  }
+
+  const newUser: StoredUserAccount = {
+    id: `usr-${crypto.randomBytes(8).toString('hex')}`,
+    username,
+    displayName,
+    salt,
+    passwordHash,
+    recoveryQuestion: recoveryQuestion || undefined,
+    recoveryAnswerSalt,
+    recoveryAnswerHash,
+    recoveryCodeSalt,
+    recoveryCodeHash,
+    createdAt: nowIso,
+    updatedAt: nowIso,
+  };
+
+  db.users.push(newUser);
+  // Initialize a fresh ₹0 isolated workspace for this new user
+  db.userWorkspaces[normalizedLower] = {
+    workspace: createEmptyWorkspace(displayName, ''),
+    revision: 0,
+    updatedAt: nowIso,
+    appliedMutationIds: [],
+  };
+  writeDb(db);
+
+  return {
+    ok: true,
+    username: newUser.username,
+    displayName: newUser.displayName,
+    recoveryCode,
+  };
+}
+
 export function verifyOwnerLogin(usernameInput: string, passwordInput: string): {
   ok: boolean;
   username?: string;
+  displayName?: string;
 } {
   const cleanUser = usernameInput.trim();
   if (!cleanUser || !passwordInput) return { ok: false };
 
   const db = readDb();
 
-  // 1. If the owner explicitly rotated their password in Settings, verify against that stored scrypt hash
+  // 1. Check registered accounts in db.users first
+  const user = findUserAccount(db.users, cleanUser);
+  if (user) {
+    if (verifyAgainstCredential(cleanUser, passwordInput, user)) {
+      return { ok: true, username: user.username, displayName: user.displayName };
+    }
+    return { ok: false };
+  }
+
+  // 2. If the legacy built-in owner explicitly rotated their password prior to user migration
   if (
     db.owner &&
     db.owner.rotatedByOwner === true &&
     db.owner.username.toLowerCase() === CONFIGURED_OWNER_HASH.username.toLowerCase()
   ) {
     if (verifyAgainstCredential(cleanUser, passwordInput, db.owner)) {
-      return { ok: true, username: db.owner.username };
+      return {
+        ok: true,
+        username: db.owner.username,
+        displayName: CONFIGURED_OWNER_HASH.displayName,
+      };
     }
     return { ok: false };
   }
 
-  // 2. Verify against the configured single-owner salted scrypt hash
+  // 3. Verify against the configured default single-owner salted scrypt hash
   if (verifyAgainstCredential(cleanUser, passwordInput, CONFIGURED_OWNER_HASH)) {
-    return { ok: true, username: CONFIGURED_OWNER_HASH.username };
+    return {
+      ok: true,
+      username: CONFIGURED_OWNER_HASH.username,
+      displayName: CONFIGURED_OWNER_HASH.displayName,
+    };
   }
 
-  // 3. Also accept environment-configured credentials if explicitly set in Secrets
+  // 4. Also accept environment-configured credentials if explicitly set in Secrets
   const envCred = getEnvCredentials();
   if (envCred && verifyAgainstCredential(cleanUser, passwordInput, envCred)) {
-    return { ok: true, username: envCred.username };
+    return { ok: true, username: envCred.username, displayName: envCred.username };
   }
 
   return { ok: false };
+}
+
+export function getRecoveryOptionsForUsername(usernameInput: string): {
+  found: boolean;
+  hasSecurityQuestion: boolean;
+  recoveryQuestion?: string;
+  hasRecoveryCode: boolean;
+} {
+  const clean = usernameInput.trim();
+  if (!clean) {
+    return { found: false, hasSecurityQuestion: false, hasRecoveryCode: false };
+  }
+  const db = readDb();
+  const user = findUserAccount(db.users, clean);
+  if (!user) {
+    return { found: false, hasSecurityQuestion: false, hasRecoveryCode: false };
+  }
+  return {
+    found: true,
+    hasSecurityQuestion: Boolean(user.recoveryQuestion && user.recoveryAnswerHash),
+    recoveryQuestion: user.recoveryQuestion,
+    hasRecoveryCode: Boolean(user.recoveryCodeHash),
+  };
+}
+
+export function resetUserPassword(params: {
+  username: unknown;
+  method: unknown;
+  recoveryAnswer?: unknown;
+  recoveryCode?: unknown;
+  newPassword: unknown;
+}): { ok: boolean; status?: number; error?: string; username?: string; displayName?: string } {
+  const cleanUser = typeof params.username === 'string' ? params.username.trim() : '';
+  if (!cleanUser) {
+    return { ok: false, status: 400, error: 'Enter your username to reset your password.' };
+  }
+  const passCheck = validatePasswordInput(params.newPassword);
+  if (!passCheck.ok) {
+    return { ok: false, status: 400, error: passCheck.error };
+  }
+
+  const method = params.method === 'code' ? 'code' : 'question';
+  const db = readDb();
+  const user = findUserAccount(db.users, cleanUser);
+  if (!user) {
+    return {
+      ok: false,
+      status: 400,
+      error: 'Unable to verify recovery details for this username. Double-check your username or create a new account.',
+    };
+  }
+
+  let verified = false;
+  if (method === 'question') {
+    const answerRaw = typeof params.recoveryAnswer === 'string' ? params.recoveryAnswer : '';
+    if (!user.recoveryAnswerSalt || !user.recoveryAnswerHash) {
+      return {
+        ok: false,
+        status: 400,
+        error: 'This account does not have a security question configured. Try using your Recovery Code instead.',
+      };
+    }
+    verified = verifyPasswordScrypt(
+      normalizeRecoveryAnswer(answerRaw),
+      user.recoveryAnswerSalt,
+      user.recoveryAnswerHash
+    );
+  } else {
+    const codeRaw = typeof params.recoveryCode === 'string' ? params.recoveryCode : '';
+    if (!user.recoveryCodeSalt || !user.recoveryCodeHash) {
+      return {
+        ok: false,
+        status: 400,
+        error: 'This account does not have a recovery code configured. Try using your Security Question instead.',
+      };
+    }
+    verified = verifyPasswordScrypt(
+      normalizeRecoveryCode(codeRaw),
+      user.recoveryCodeSalt,
+      user.recoveryCodeHash
+    );
+  }
+
+  if (!verified) {
+    return {
+      ok: false,
+      status: 401,
+      error:
+        method === 'question'
+          ? 'The security answer did not match. Please try again or use your Recovery Code.'
+          : 'The recovery code did not match. Please check the code and try again.',
+    };
+  }
+
+  const nowIso = new Date().toISOString();
+  const newSalt = crypto.randomBytes(16).toString('hex');
+  const newHash = hashPasswordScrypt(passCheck.value, newSalt);
+  user.salt = newSalt;
+  user.passwordHash = newHash;
+  user.updatedAt = nowIso;
+
+  // Revoke all previous sessions for this user
+  const userLower = user.username.toLowerCase();
+  db.sessions = db.sessions.filter((s) => s.username.toLowerCase() !== userLower);
+  writeDb(db);
+
+  return {
+    ok: true,
+    username: user.username,
+    displayName: user.displayName,
+  };
+}
+
+function getOrMaterializeActiveCredential(
+  db: ReturnType<typeof readDb>,
+  username: string
+): {
+  userInList?: StoredUserAccount;
+  username: string;
+  displayName: string;
+  salt: string;
+  passwordHash: string;
+} | null {
+  const existing = findUserAccount(db.users, username);
+  if (existing) {
+    return {
+      userInList: existing,
+      username: existing.username,
+      displayName: existing.displayName,
+      salt: existing.salt,
+      passwordHash: existing.passwordHash,
+    };
+  }
+  if (username.toLowerCase() === CONFIGURED_OWNER_HASH.username.toLowerCase()) {
+    const active =
+      db.owner &&
+      db.owner.rotatedByOwner === true &&
+      db.owner.username.toLowerCase() === CONFIGURED_OWNER_HASH.username.toLowerCase()
+        ? db.owner
+        : CONFIGURED_OWNER_HASH;
+    return {
+      username: CONFIGURED_OWNER_HASH.username,
+      displayName: CONFIGURED_OWNER_HASH.displayName,
+      salt: active.salt,
+      passwordHash: active.passwordHash,
+    };
+  }
+  return null;
+}
+
+export function changeUserPassword(
+  username: string,
+  currentPassword: string,
+  newPassword: string
+): { ok: boolean; status?: number; error?: string } {
+  const passCheck = validatePasswordInput(newPassword);
+  if (!passCheck.ok) {
+    return { ok: false, status: 400, error: passCheck.error };
+  }
+
+  const db = readDb();
+  const active = getOrMaterializeActiveCredential(db, username);
+  if (!active) {
+    return { ok: false, status: 400, error: 'Account credentials cannot be changed for this login.' };
+  }
+
+  if (!verifyAgainstCredential(active.username, currentPassword, active)) {
+    return { ok: false, status: 401, error: 'Current password is incorrect.' };
+  }
+
+  const nowIso = new Date().toISOString();
+  const newSalt = crypto.randomBytes(16).toString('hex');
+  const newHash = hashPasswordScrypt(passCheck.value, newSalt);
+
+  if (active.userInList) {
+    active.userInList.salt = newSalt;
+    active.userInList.passwordHash = newHash;
+    active.userInList.updatedAt = nowIso;
+  } else {
+    db.users.push({
+      id: `usr-${crypto.randomBytes(8).toString('hex')}`,
+      username: active.username,
+      displayName: active.displayName,
+      salt: newSalt,
+      passwordHash: newHash,
+      createdAt: db.owner?.createdAt ?? nowIso,
+      updatedAt: nowIso,
+    });
+  }
+
+  const userLower = active.username.toLowerCase();
+  db.sessions = db.sessions.filter((s) => s.username.toLowerCase() !== userLower);
+  writeDb(db);
+  return { ok: true };
+}
+
+export function updateUserRecoverySettings(
+  username: string,
+  params: {
+    currentPassword: unknown;
+    recoveryQuestion?: unknown;
+    recoveryAnswer?: unknown;
+    regenerateRecoveryCode?: unknown;
+  }
+): {
+  ok: boolean;
+  status?: number;
+  error?: string;
+  recoveryCode?: string;
+  recoveryQuestion?: string;
+} {
+  const currentPassword = typeof params.currentPassword === 'string' ? params.currentPassword : '';
+  if (!currentPassword) {
+    return { ok: false, status: 400, error: 'Enter your current password to update recovery settings.' };
+  }
+
+  const db = readDb();
+  const active = getOrMaterializeActiveCredential(db, username);
+  if (!active) {
+    return { ok: false, status: 400, error: 'Recovery settings are unavailable for this login.' };
+  }
+
+  if (!verifyAgainstCredential(active.username, currentPassword, active)) {
+    return { ok: false, status: 401, error: 'Current password is incorrect.' };
+  }
+
+  const recoveryQuestion =
+    typeof params.recoveryQuestion === 'string' ? params.recoveryQuestion.trim().slice(0, 160) : '';
+  const recoveryAnswerRaw =
+    typeof params.recoveryAnswer === 'string' ? params.recoveryAnswer.trim().slice(0, 120) : '';
+  const shouldRegenerateCode = Boolean(params.regenerateRecoveryCode);
+
+  if (!recoveryQuestion && !recoveryAnswerRaw && !shouldRegenerateCode) {
+    return {
+      ok: false,
+      status: 400,
+      error: 'Provide a security question and answer, or choose to generate a new recovery code.',
+    };
+  }
+  if ((recoveryQuestion && recoveryAnswerRaw.length < 2) || (recoveryAnswerRaw && recoveryQuestion.length < 5)) {
+    return {
+      ok: false,
+      status: 400,
+      error: 'Enter both a security question (5+ chars) and an answer (2+ chars).',
+    };
+  }
+
+  const nowIso = new Date().toISOString();
+  let user = active.userInList;
+  if (!user) {
+    user = {
+      id: `usr-${crypto.randomBytes(8).toString('hex')}`,
+      username: active.username,
+      displayName: active.displayName,
+      salt: active.salt,
+      passwordHash: active.passwordHash,
+      createdAt: db.owner?.createdAt ?? nowIso,
+      updatedAt: nowIso,
+    };
+    db.users.push(user);
+  }
+
+  if (recoveryQuestion && recoveryAnswerRaw) {
+    const answerSalt = crypto.randomBytes(16).toString('hex');
+    user.recoveryQuestion = recoveryQuestion;
+    user.recoveryAnswerSalt = answerSalt;
+    user.recoveryAnswerHash = hashPasswordScrypt(normalizeRecoveryAnswer(recoveryAnswerRaw), answerSalt);
+  }
+
+  let newRecoveryCode: string | undefined;
+  if (shouldRegenerateCode || !user.recoveryCodeHash) {
+    newRecoveryCode = generateRecoveryCode();
+    const codeSalt = crypto.randomBytes(16).toString('hex');
+    user.recoveryCodeSalt = codeSalt;
+    user.recoveryCodeHash = hashPasswordScrypt(normalizeRecoveryCode(newRecoveryCode), codeSalt);
+  }
+
+  user.updatedAt = nowIso;
+  // Ensure user's workspace slot exists
+  getUserWorkspaceSlot(db, user.username, user.displayName);
+  writeDb(db);
+
+  return {
+    ok: true,
+    recoveryCode: newRecoveryCode,
+    recoveryQuestion: user.recoveryQuestion,
+  };
 }
 
 export function createSession(username: string): string {
@@ -170,9 +683,17 @@ export function createSession(username: string): string {
     username,
     expiresAt: Date.now() + SESSION_TTL_MS,
   });
-  // Keep up to MAX_CONCURRENT_SESSIONS concurrent devices for single owner
-  if (db.sessions.length > MAX_CONCURRENT_SESSIONS) {
-    db.sessions = db.sessions.slice(-MAX_CONCURRENT_SESSIONS);
+
+  // Cap concurrent sessions per user
+  const userLower = username.toLowerCase();
+  const userSessions = db.sessions.filter((s) => s.username.toLowerCase() === userLower);
+  if (userSessions.length > MAX_CONCURRENT_SESSIONS_PER_USER) {
+    const toDrop = new Set(
+      userSessions
+        .slice(0, userSessions.length - MAX_CONCURRENT_SESSIONS_PER_USER)
+        .map((s) => s.tokenHash)
+    );
+    db.sessions = db.sessions.filter((s) => !toDrop.has(s.tokenHash));
   }
   writeDb(db);
   return token;
@@ -186,9 +707,14 @@ export function revokeSession(token: string | null): void {
   writeDb(db);
 }
 
-export function revokeAllSessions(): void {
+export function revokeAllSessions(username?: string): void {
   const db = readDb();
-  db.sessions = [];
+  if (username) {
+    const target = username.toLowerCase();
+    db.sessions = db.sessions.filter((s) => s.username.toLowerCase() !== target);
+  } else {
+    db.sessions = [];
+  }
   writeDb(db);
 }
 

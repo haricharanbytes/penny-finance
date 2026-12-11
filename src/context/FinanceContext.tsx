@@ -189,13 +189,43 @@ interface FinanceContextValue {
     username: string;
     password: string;
     displayName: string;
-  }) => Promise<{ ok: boolean; error?: string }>;
+  }) => Promise<{ ok: boolean; error?: string; recoveryCode?: string }>;
+  registerAccount: (params: {
+    username: string;
+    password: string;
+    displayName?: string;
+    recoveryQuestion?: string;
+    recoveryAnswer?: string;
+  }) => Promise<{ ok: boolean; error?: string; recoveryCode?: string }>;
   signIn: (username: string, password: string) => Promise<{ ok: boolean; error?: string }>;
   signOut: () => Promise<void>;
+  fetchRecoveryOptions: (username: string) => Promise<{
+    ok: boolean;
+    found?: boolean;
+    hasSecurityQuestion?: boolean;
+    recoveryQuestion?: string;
+    hasRecoveryCode?: boolean;
+    error?: string;
+  }>;
+  resetPassword: (params: {
+    username: string;
+    method: 'question' | 'code';
+    recoveryAnswer?: string;
+    recoveryCode?: string;
+    newPassword: string;
+  }) => Promise<{ ok: boolean; error?: string }>;
   changePassword: (
     currentPassword: string,
     newPassword: string
   ) => Promise<{ ok: boolean; error?: string }>;
+  updateRecoverySettings: (params: {
+    currentPassword: string;
+    recoveryQuestion?: string;
+    recoveryAnswer?: string;
+    regenerateRecoveryCode?: boolean;
+  }) => Promise<{ ok: boolean; error?: string; recoveryCode?: string; recoveryQuestion?: string }>;
+  pendingRecoveryCode: string | null;
+  dismissRecoveryCode: () => void;
 
   // CRUD actions (local-first IndexedDB + atomic server sync across devices)
   addTransaction: (tx: Omit<Transaction, 'id' | 'createdAt'>) => void;
@@ -268,6 +298,11 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
   const [syncError, setSyncError] = useState<string | null>(null);
   const [lastSyncedAt, setLastSyncedAt] = useState<string | null>(null);
   const [isPersistentStorageGranted, setIsPersistentStorageGranted] = useState(false);
+  const [pendingRecoveryCode, setPendingRecoveryCode] = useState<string | null>(null);
+
+  const dismissRecoveryCode = useCallback(() => {
+    setPendingRecoveryCode(null);
+  }, []);
 
   // Kept strictly in React JS memory (never localStorage / sessionStorage)
   const tokenRef = useRef<string | null>(null);
@@ -846,6 +881,63 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
     [apiFetch, fetchWorkspace]
   );
 
+  const registerAccount = useCallback(
+    async (params: {
+      username: string;
+      password: string;
+      displayName?: string;
+      recoveryQuestion?: string;
+      recoveryAnswer?: string;
+    }) => {
+      try {
+        const res = await apiFetch('/api/auth/register', {
+          method: 'POST',
+          body: JSON.stringify(params),
+        });
+        const data = await parseJsonSafe<{
+          authenticated?: boolean;
+          username?: string;
+          displayName?: string;
+          token?: string;
+          recoveryCode?: string;
+          hasRecoverySetup?: boolean;
+          recoveryQuestion?: string;
+          error?: string;
+        }>(res);
+        if (!res.ok || !data?.authenticated) {
+          return {
+            ok: false,
+            error:
+              data?.error ??
+              `Account creation failed (HTTP ${res.status}). Please refresh and try again.`,
+          };
+        }
+        tokenRef.current = data.token ?? null;
+        ownerUsernameRef.current = data.username;
+        revisionRef.current = -1;
+        workspaceRef.current = null;
+        setPendingRecoveryCode(data.recoveryCode ?? null);
+        setAuthStatus({
+          authenticated: true,
+          needsSetup: false,
+          usesEnvCredentials: false,
+          username: data.username,
+          displayName: data.displayName,
+          hasRecoverySetup: data.hasRecoverySetup ?? true,
+          recoveryQuestion: data.recoveryQuestion,
+        });
+        await fetchWorkspace(true, true);
+        return { ok: true, recoveryCode: data.recoveryCode };
+      } catch {
+        return {
+          ok: false,
+          error: 'Unable to reach authentication server. Please check your connection and try again.',
+        };
+      }
+    },
+    [apiFetch, fetchWorkspace]
+  );
+
   const signIn = useCallback(
     async (username: string, password: string) => {
       try {
@@ -856,27 +948,40 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
         const data = await parseJsonSafe<{
           authenticated?: boolean;
           username?: string;
+          displayName?: string;
           token?: string;
+          hasRecoverySetup?: boolean;
+          recoveryQuestion?: string;
           error?: string;
         }>(res);
         if (!res.ok || !data?.authenticated) {
+          let fallbackError = 'Unable to sign in. Please refresh and try again.';
+          if (res.status === 401) {
+            fallbackError = 'Invalid username or password.';
+          } else if (res.status === 429) {
+            fallbackError = 'Too many failed sign-in attempts. Please wait a few minutes and try again.';
+          } else if (res.status >= 500) {
+            fallbackError = 'Authentication server encountered an error. Please try again.';
+          } else if (!data) {
+            fallbackError = `Authentication endpoint returned an unexpected response (HTTP ${res.status}). Please refresh the page.`;
+          }
           return {
             ok: false,
-            error:
-              data?.error ??
-              (res.status >= 500
-                ? 'Authentication server encountered an error. Please try again.'
-                : 'Invalid username or password.'),
+            error: data?.error ?? fallbackError,
           };
         }
         tokenRef.current = data.token ?? null;
         ownerUsernameRef.current = data.username;
         revisionRef.current = -1;
+        workspaceRef.current = null;
         setAuthStatus((prev) => ({
           authenticated: true,
           needsSetup: false,
           usesEnvCredentials: prev?.usesEnvCredentials ?? false,
           username: data.username,
+          displayName: data.displayName,
+          hasRecoverySetup: data.hasRecoverySetup,
+          recoveryQuestion: data.recoveryQuestion,
         }));
         await fetchWorkspace(true, true);
         if (pendingQueueRef.current.length > 0) {
@@ -888,6 +993,90 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
       }
     },
     [apiFetch, fetchWorkspace, flushMutationQueue]
+  );
+
+  const fetchRecoveryOptions = useCallback(
+    async (username: string) => {
+      try {
+        const res = await apiFetch('/api/auth/recovery-options', {
+          method: 'POST',
+          body: JSON.stringify({ username }),
+        });
+        const data = await parseJsonSafe<{
+          found?: boolean;
+          hasSecurityQuestion?: boolean;
+          recoveryQuestion?: string;
+          hasRecoveryCode?: boolean;
+          error?: string;
+        }>(res);
+        if (!res.ok || !data) {
+          return {
+            ok: false,
+            error: data?.error ?? 'Unable to look up account recovery options.',
+          };
+        }
+        return {
+          ok: true,
+          found: data.found,
+          hasSecurityQuestion: data.hasSecurityQuestion,
+          recoveryQuestion: data.recoveryQuestion,
+          hasRecoveryCode: data.hasRecoveryCode,
+        };
+      } catch {
+        return { ok: false, error: 'Unable to reach authentication server.' };
+      }
+    },
+    [apiFetch]
+  );
+
+  const resetPassword = useCallback(
+    async (params: {
+      username: string;
+      method: 'question' | 'code';
+      recoveryAnswer?: string;
+      recoveryCode?: string;
+      newPassword: string;
+    }) => {
+      try {
+        const res = await apiFetch('/api/auth/reset-password', {
+          method: 'POST',
+          body: JSON.stringify(params),
+        });
+        const data = await parseJsonSafe<{
+          authenticated?: boolean;
+          username?: string;
+          displayName?: string;
+          token?: string;
+          hasRecoverySetup?: boolean;
+          recoveryQuestion?: string;
+          error?: string;
+        }>(res);
+        if (!res.ok || !data?.authenticated) {
+          return {
+            ok: false,
+            error: data?.error ?? `Unable to reset password (HTTP ${res.status}).`,
+          };
+        }
+        tokenRef.current = data.token ?? null;
+        ownerUsernameRef.current = data.username;
+        revisionRef.current = -1;
+        workspaceRef.current = null;
+        setAuthStatus({
+          authenticated: true,
+          needsSetup: false,
+          usesEnvCredentials: false,
+          username: data.username,
+          displayName: data.displayName,
+          hasRecoverySetup: data.hasRecoverySetup,
+          recoveryQuestion: data.recoveryQuestion,
+        });
+        await fetchWorkspace(true, true);
+        return { ok: true };
+      } catch {
+        return { ok: false, error: 'Unable to reach authentication server.' };
+      }
+    },
+    [apiFetch, fetchWorkspace]
   );
 
   const signOut = useCallback(async () => {
@@ -903,8 +1092,18 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
       setWorkspace(null);
       setLastSyncedAt(null);
       setSyncError(null);
+      setPendingRecoveryCode(null);
       setAuthStatus((prev) =>
-        prev ? { ...prev, authenticated: false, username: undefined } : prev
+        prev
+          ? {
+              ...prev,
+              authenticated: false,
+              username: undefined,
+              displayName: undefined,
+              hasRecoverySetup: undefined,
+              recoveryQuestion: undefined,
+            }
+          : prev
       );
       document.documentElement.classList.remove('dark');
     }
@@ -917,9 +1116,9 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
           method: 'POST',
           body: JSON.stringify({ currentPassword, newPassword }),
         });
-        const data = (await res.json()) as { ok?: boolean; token?: string; error?: string };
-        if (!res.ok || !data.ok) {
-          return { ok: false, error: data.error ?? 'Could not update password.' };
+        const data = await parseJsonSafe<{ ok?: boolean; token?: string; error?: string }>(res);
+        if (!res.ok || !data?.ok) {
+          return { ok: false, error: data?.error ?? 'Could not update password.' };
         }
         if (data.token) {
           tokenRef.current = data.token;
@@ -927,6 +1126,49 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
         return { ok: true };
       } catch {
         return { ok: false, error: 'Unable to update password.' };
+      }
+    },
+    [apiFetch]
+  );
+
+  const updateRecoverySettings = useCallback(
+    async (params: {
+      currentPassword: string;
+      recoveryQuestion?: string;
+      recoveryAnswer?: string;
+      regenerateRecoveryCode?: boolean;
+    }) => {
+      try {
+        const res = await apiFetch('/api/auth/recovery-settings', {
+          method: 'POST',
+          body: JSON.stringify(params),
+        });
+        const data = await parseJsonSafe<{
+          ok?: boolean;
+          recoveryCode?: string;
+          recoveryQuestion?: string;
+          hasRecoverySetup?: boolean;
+          error?: string;
+        }>(res);
+        if (!res.ok || !data?.ok) {
+          return { ok: false, error: data?.error ?? 'Could not update recovery settings.' };
+        }
+        setAuthStatus((prev) =>
+          prev
+            ? {
+                ...prev,
+                hasRecoverySetup: data.hasRecoverySetup ?? true,
+                recoveryQuestion: data.recoveryQuestion ?? prev.recoveryQuestion,
+              }
+            : prev
+        );
+        return {
+          ok: true,
+          recoveryCode: data.recoveryCode,
+          recoveryQuestion: data.recoveryQuestion,
+        };
+      } catch {
+        return { ok: false, error: 'Unable to update recovery settings.' };
       }
     },
     [apiFetch]
@@ -1455,9 +1697,15 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
       isPersistentStorageGranted,
       syncNow,
       setupOwner,
+      registerAccount,
       signIn,
       signOut,
+      fetchRecoveryOptions,
+      resetPassword,
       changePassword,
+      updateRecoverySettings,
+      pendingRecoveryCode,
+      dismissRecoveryCode,
       addTransaction,
       updateTransaction,
       deleteTransaction,
@@ -1500,9 +1748,15 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
       isPersistentStorageGranted,
       syncNow,
       setupOwner,
+      registerAccount,
       signIn,
       signOut,
+      fetchRecoveryOptions,
+      resetPassword,
       changePassword,
+      updateRecoverySettings,
+      pendingRecoveryCode,
+      dismissRecoveryCode,
       addTransaction,
       updateTransaction,
       deleteTransaction,

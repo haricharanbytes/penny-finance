@@ -249,6 +249,9 @@ export interface AuthStatusResponse {
   needsSetup: boolean;
   usesEnvCredentials: boolean;
   username?: string;
+  displayName?: string;
+  hasRecoverySetup?: boolean;
+  recoveryQuestion?: string;
 }
 
 export interface FinancialInsight {

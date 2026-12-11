@@ -1,0 +1,189 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import {
+  changeUserPassword,
+  getRecoveryOptionsForUsername,
+  registerUserAccount,
+  resetUserPassword,
+  updateUserRecoverySettings,
+  verifyOwnerLogin,
+} from './auth.ts';
+import {
+  getUserWorkspaceSlot,
+  readDb,
+  resetDbCacheForTests,
+  runWorkspaceTransaction,
+} from './store.ts';
+import { applyWorkspaceMutation } from './workspaceEngine.ts';
+
+function withIsolatedDb(fn: () => void): void {
+  const prevDir = process.env.ALDER_DATA_DIR;
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'alder-auth-unit-'));
+  process.env.ALDER_DATA_DIR = tmpDir;
+  resetDbCacheForTests();
+  try {
+    fn();
+  } finally {
+    if (prevDir === undefined) {
+      delete process.env.ALDER_DATA_DIR;
+    } else {
+      process.env.ALDER_DATA_DIR = prevDir;
+    }
+    resetDbCacheForTests();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+
+test('registers a new account with salted scrypt hash, prevents duplicates, and signs in reliably', () => {
+  withIsolatedDb(() => {
+    const reg = registerUserAccount({
+      username: 'Priya.K',
+      password: 'MyStrongPassword#9',
+      displayName: 'Priya',
+      recoveryQuestion: 'What city were you born in?',
+      recoveryAnswer: 'Bengaluru',
+    });
+
+    assert.equal(reg.ok, true);
+    assert.equal(reg.username, 'Priya.K');
+    assert.ok(reg.recoveryCode && reg.recoveryCode.startsWith('ALDER-'));
+
+    // Plaintext password & answer must never appear in persisted DB JSON
+    const rawDisk = fs.readFileSync(
+      path.join(process.env.ALDER_DATA_DIR!, 'alder-ledger.json'),
+      'utf8'
+    );
+    assert.equal(rawDisk.includes('MyStrongPassword#9'), false);
+    assert.equal(rawDisk.includes('Bengaluru'), false);
+    assert.equal(rawDisk.includes(reg.recoveryCode!), false);
+
+    // Duplicate registration (case-insensitive) is rejected with 409
+    const dup = registerUserAccount({
+      username: 'priya.k',
+      password: 'AnotherPassword#9',
+    });
+    assert.equal(dup.ok, false);
+    assert.equal(dup.status, 409);
+
+    // Login succeeds case-insensitively on username and tolerates accidental pasted trailing whitespace
+    const okLogin = verifyOwnerLogin('priya.k ', 'MyStrongPassword#9 ');
+    assert.equal(okLogin.ok, true);
+    assert.equal(okLogin.username, 'Priya.K');
+
+    // Wrong password fails
+    const badLogin = verifyOwnerLogin('priya.k', 'WrongPassword#9');
+    assert.equal(badLogin.ok, false);
+  });
+});
+
+test('supports password reset via security question and via recovery code', () => {
+  withIsolatedDb(() => {
+    const reg = registerUserAccount({
+      username: 'arjun_dev',
+      password: 'InitialPassword#1',
+      recoveryQuestion: 'What was the name of your first school?',
+      recoveryAnswer: 'St Joseph High',
+    });
+    assert.equal(reg.ok, true);
+    const recoveryCode = reg.recoveryCode!;
+
+    const opts = getRecoveryOptionsForUsername('ARJUN_DEV');
+    assert.equal(opts.found, true);
+    assert.equal(opts.hasSecurityQuestion, true);
+    assert.equal(opts.recoveryQuestion, 'What was the name of your first school?');
+    assert.equal(opts.hasRecoveryCode, true);
+
+    // Wrong answer rejected
+    const badReset = resetUserPassword({
+      username: 'arjun_dev',
+      method: 'question',
+      recoveryAnswer: 'Wrong School',
+      newPassword: 'ResetPassword#2',
+    });
+    assert.equal(badReset.ok, false);
+    assert.equal(badReset.status, 401);
+
+    // Correct answer (case-insensitive, extra spaces normalized) succeeds
+    const goodReset1 = resetUserPassword({
+      username: 'arjun_dev',
+      method: 'question',
+      recoveryAnswer: '  st   joseph high ',
+      newPassword: 'ResetPassword#2',
+    });
+    assert.equal(goodReset1.ok, true);
+    assert.equal(verifyOwnerLogin('arjun_dev', 'InitialPassword#1').ok, false);
+    assert.equal(verifyOwnerLogin('arjun_dev', 'ResetPassword#2').ok, true);
+
+    // Reset via recovery code (with lowercase/no dashes) also succeeds
+    const goodReset2 = resetUserPassword({
+      username: 'arjun_dev',
+      method: 'code',
+      recoveryCode: recoveryCode.toLowerCase().replace(/-/g, ''),
+      newPassword: 'ResetPassword#3',
+    });
+    assert.equal(goodReset2.ok, true);
+    assert.equal(verifyOwnerLogin('arjun_dev', 'ResetPassword#3').ok, true);
+  });
+});
+
+test('supports password change and recovery setup for existing account and isolates per-user workspaces', () => {
+  withIsolatedDb(() => {
+    // Register two separate users
+    assert.equal(
+      registerUserAccount({
+        username: 'user_alpha',
+        password: 'AlphaPassword#1',
+        displayName: 'Alpha',
+      }).ok,
+      true
+    );
+    assert.equal(
+      registerUserAccount({
+        username: 'user_beta',
+        password: 'BetaPassword#1',
+        displayName: 'Beta',
+      }).ok,
+      true
+    );
+
+    // Change password for user_alpha
+    assert.equal(changeUserPassword('user_alpha', 'AlphaPassword#1', 'AlphaPassword#2').ok, true);
+    assert.equal(verifyOwnerLogin('user_alpha', 'AlphaPassword#1').ok, false);
+    assert.equal(verifyOwnerLogin('user_alpha', 'AlphaPassword#2').ok, true);
+
+    // Update recovery settings for user_alpha
+    const recUpdate = updateUserRecoverySettings('user_alpha', {
+      currentPassword: 'AlphaPassword#2',
+      recoveryQuestion: 'What is your favorite book?',
+      recoveryAnswer: 'Wings of Fire',
+      regenerateRecoveryCode: true,
+    });
+    assert.equal(recUpdate.ok, true);
+    assert.ok(recUpdate.recoveryCode?.startsWith('ALDER-'));
+
+    // Mutate user_alpha's workspace and confirm user_beta's workspace remains untouched
+    runWorkspaceTransaction(
+      (draft) =>
+        applyWorkspaceMutation(draft, 'add_transaction', {
+          id: 'tx-alpha-1',
+          type: 'expense',
+          title: 'Alpha lunch',
+          amount: 1250,
+          categoryId: 'cat-food',
+          date: '2026-12-10',
+          paymentMethod: 'UPI',
+          createdAt: '2026-12-10T10:00:00.000Z',
+        }),
+      { username: 'user_alpha' }
+    );
+
+    const db = readDb();
+    const alphaSlot = getUserWorkspaceSlot(db, 'user_alpha');
+    const betaSlot = getUserWorkspaceSlot(db, 'user_beta');
+    assert.equal(alphaSlot.workspace.transactions.length, 1);
+    assert.equal(betaSlot.workspace.transactions.length, 0);
+  });
+});

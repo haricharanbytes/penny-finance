@@ -22,11 +22,13 @@ import type { DatabaseState } from '../../server/store';
 function makeDb(): DatabaseState {
   return {
     owner: null,
+    users: [],
     sessions: [],
     workspace: createEmptyWorkspace('Personal Ledger', ''),
     revision: 0,
     updatedAt: '',
     appliedMutationIds: [],
+    userWorkspaces: {},
   };
 }
 

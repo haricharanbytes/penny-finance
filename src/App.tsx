@@ -20,6 +20,9 @@ import {
   LogOut,
   HandCoins,
   Wallet,
+  Copy,
+  Check,
+  KeyRound,
 } from 'lucide-react';
 import { AnimatePresence, motion } from 'motion/react';
 import type { NavigationView, Transaction, TransactionType } from './types/finance';
@@ -55,9 +58,19 @@ const NAV_ITEMS: { id: NavigationView; label: string; icon: React.ComponentType<
 ];
 
 function WorkspaceShell() {
-  const { authStatus, workspace, isLoading, syncError, updateSettings, signOut } = useFinance();
+  const {
+    authStatus,
+    workspace,
+    isLoading,
+    syncError,
+    updateSettings,
+    signOut,
+    pendingRecoveryCode,
+    dismissRecoveryCode,
+  } = useFinance();
   const [activeView, setActiveView] = useState<NavigationView>('dashboard');
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const [copiedRecoveryCode, setCopiedRecoveryCode] = useState(false);
 
   const [txModalOpen, setTxModalOpen] = useState(false);
   const [editingTx, setEditingTx] = useState<Transaction | null>(null);
@@ -317,6 +330,81 @@ function WorkspaceShell() {
         defaultDate={txDefaultDate}
         defaultType={txDefaultType}
       />
+
+      {pendingRecoveryCode && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="recovery-code-title"
+          className="fixed inset-0 z-50 bg-black/50 backdrop-blur-[2px] flex items-center justify-center p-4"
+        >
+          <div className="w-full max-w-md rounded-2xl bg-white dark:bg-[#181816] border border-[#E7E5E0] dark:border-[#2A2A27] p-6 space-y-4 shadow-xl">
+            <div className="flex items-center gap-2.5">
+              <div className="w-9 h-9 rounded-lg bg-[#F0FDF4] dark:bg-[#122619] border border-[#BBF7D0] dark:border-[#1E4D2B] flex items-center justify-center text-[#15803D] dark:text-[#4ADE80]">
+                <KeyRound className="w-4 h-4" aria-hidden="true" />
+              </div>
+              <div>
+                <h2
+                  id="recovery-code-title"
+                  className="text-base font-semibold text-[#1C1917] dark:text-[#F5F5F0]"
+                >
+                  Save Your Recovery Code
+                </h2>
+                <p className="text-xs text-[#78716C] dark:text-[#A8A29E]">
+                  Shown once · Use this if you ever forget your password
+                </p>
+              </div>
+            </div>
+
+            <p className="text-xs leading-relaxed text-[#57534E] dark:text-[#A8A29E]">
+              Your account is ready! Store this backup code somewhere safe. Together with your
+              security question, it lets you reset your password anytime.
+            </p>
+
+            <div className="flex items-center justify-between gap-2 px-3.5 py-3 rounded-lg bg-[#F8F8F6] dark:bg-[#121210] border border-[#E2DFD7] dark:border-[#2C2C28]">
+              <code
+                data-testid="one-time-recovery-code"
+                className="font-mono text-sm font-semibold tracking-wider text-[#1C1917] dark:text-[#F5F5F0] select-all"
+              >
+                {pendingRecoveryCode}
+              </code>
+              <button
+                type="button"
+                onClick={() => {
+                  void navigator.clipboard?.writeText(pendingRecoveryCode);
+                  setCopiedRecoveryCode(true);
+                  window.setTimeout(() => setCopiedRecoveryCode(false), 2000);
+                }}
+                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md text-xs font-medium bg-white dark:bg-[#22221F] border border-[#D6D3D1] dark:border-[#353530] text-[#1C1917] dark:text-[#F5F5F0] hover:bg-[#F5F5F4] dark:hover:bg-[#2A2A26]"
+              >
+                {copiedRecoveryCode ? (
+                  <>
+                    <Check className="w-3.5 h-3.5 text-[#15803D]" aria-hidden="true" />
+                    Copied
+                  </>
+                ) : (
+                  <>
+                    <Copy className="w-3.5 h-3.5" aria-hidden="true" />
+                    Copy
+                  </>
+                )}
+              </button>
+            </div>
+
+            <button
+              type="button"
+              data-testid="dismiss-recovery-code"
+              onClick={() => {
+                setCopiedRecoveryCode(false);
+                dismissRecoveryCode();
+              }}
+              className="w-full py-2.5 px-4 rounded-lg bg-[#1C1917] dark:bg-[#F5F5F0] text-white dark:text-[#111110] text-sm font-medium hover:bg-[#292524] dark:hover:bg-[#E7E5E0] transition-colors"
+            >
+              I&apos;ve saved my recovery code
+            </button>
+          </div>
+        </div>
+      )}
     </div>
   );
 }
