@@ -25,17 +25,7 @@ import type {
   UserProfile,
   WorkspaceData,
 } from '../types/finance';
-import { createEmptyWorkspace } from '../data/seedData';
 import { advanceDueDate, getTodayIstIso } from '../utils/finance';
-import {
-  changeLocalPassword,
-  getLocalAccountMetadata,
-  getLocalRecoveryOptions,
-  registerLocalAccount,
-  resetLocalPassword,
-  updateLocalRecoverySettings,
-  verifyLocalLogin,
-} from '../utils/localAuth';
 import {
   loadPendingMutationsLocal,
   mergeWorkspaces,
@@ -51,25 +41,6 @@ import {
   applyTransactionDeleteSync,
   applyTransactionUpdateSync,
 } from '../utils/sync';
-import {
-  adjustLoanBalanceTx,
-  createLoanTx,
-  deleteLoanPaymentTx,
-  deleteLoanTx,
-  LoanTransactionError,
-  manualFundsCorrectionTx,
-  recordLoanPaymentTx,
-  updateLoanTx,
-  type WorkspaceDraftState,
-} from '../engines/loanEngine';
-import {
-  deleteSalaryRecordTx,
-  markSalaryReceivedTx,
-  recordRecurringForMonthTx,
-  SalaryTransactionError,
-  saveSalaryConfigTx,
-  upsertSalaryRecordTx,
-} from '../engines/salaryEngine';
 
 export interface LoanActionResult {
   ok: boolean;
@@ -343,7 +314,6 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
   const ownerUsernameRef = useRef<string | undefined>(undefined);
   const workspaceRef = useRef<WorkspaceData | null>(null);
   const pendingAuthStatusRef = useRef<AuthStatusResponse | null>(null);
-  const backendAvailableRef = useRef<boolean>(true);
   const clientIdRef = useRef<string>(makeId('dev'));
   const revisionRef = useRef<number>(-1);
   const pendingQueueRef = useRef<QueuedMutation[]>([]);
@@ -397,36 +367,6 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
       });
     },
     []
-  );
-
-  const runLocalEngine = useCallback(
-    <T,>(mutator: (draft: WorkspaceDraftState) => T): T => {
-      const ownerKey = ownerUsernameRef.current;
-      const meta = ownerKey ? getLocalAccountMetadata(ownerKey) : null;
-      const baseWs =
-        workspaceRef.current ??
-        createEmptyWorkspace(meta?.displayName || ownerKey || 'Personal Ledger', '');
-      const draft: WorkspaceDraftState = {
-        workspace: structuredClone(baseWs),
-      };
-      const result = mutator(draft);
-      const nextWs: WorkspaceData = {
-        ...draft.workspace,
-        settings: {
-          ...draft.workspace.settings,
-          currency: 'INR',
-        },
-      };
-      const nextRev = Math.max(0, revisionRef.current) + 1;
-      const nowIso = new Date().toISOString();
-      revisionRef.current = nextRev;
-      workspaceRef.current = nextWs;
-      setWorkspace(nextWs);
-      setLastSyncedAt(nowIso);
-      persistLocalSnapshot(nextWs, nextRev, nowIso);
-      return result;
-    },
-    [persistLocalSnapshot]
   );
 
   const handleUnauthorized = useCallback(() => {
@@ -520,54 +460,11 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
           }
         }
 
-        // Static-host / local-only mode: hydrate directly from IndexedDB/localStorage without hitting /api/workspace
-        if (!backendAvailableRef.current) {
-          const existing = localLedger ?? (await readLocalLedger(ownerKey));
-          const meta = ownerKey ? getLocalAccountMetadata(ownerKey) : null;
-          if (existing) {
-            workspaceRef.current = existing.workspace;
-            revisionRef.current = existing.revision;
-            setWorkspace(existing.workspace);
-            setLastSyncedAt(existing.updatedAt);
-          } else {
-            const fresh = createEmptyWorkspace(
-              meta?.displayName || ownerKey || 'Personal Ledger',
-              ''
-            );
-            const nowIso = new Date().toISOString();
-            workspaceRef.current = fresh;
-            revisionRef.current = 0;
-            setWorkspace(fresh);
-            setLastSyncedAt(nowIso);
-            persistLocalSnapshot(fresh, 0, nowIso);
-          }
-          setSyncError(null);
-          fetchInFlightRef.current = null;
-          return true;
-        }
-
         try {
           const res = await apiFetch('/api/workspace', { cache: 'no-store' });
           if (res.status === 401) {
             handleUnauthorized();
             return false;
-          }
-          if (res.status === 404 || res.status === 405) {
-            backendAvailableRef.current = false;
-            const existing = localLedger ?? (await readLocalLedger(ownerKey));
-            const meta = ownerKey ? getLocalAccountMetadata(ownerKey) : null;
-            const ws =
-              existing?.workspace ??
-              createEmptyWorkspace(meta?.displayName || ownerKey || 'Personal Ledger', '');
-            const rev = existing?.revision ?? 0;
-            const ts = existing?.updatedAt ?? new Date().toISOString();
-            workspaceRef.current = ws;
-            revisionRef.current = rev;
-            setWorkspace(ws);
-            setLastSyncedAt(ts);
-            if (!existing) persistLocalSnapshot(ws, rev, ts);
-            setSyncError(null);
-            return true;
           }
           if (!res.ok) {
             throw new Error('Failed to load workspace data.');
@@ -621,18 +518,7 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
             setSyncError('Working from local device storage — changes will sync automatically when reconnected.');
             return true;
           }
-          const meta = ownerKey ? getLocalAccountMetadata(ownerKey) : null;
-          const fresh = createEmptyWorkspace(
-            meta?.displayName || ownerKey || 'Personal Ledger',
-            ''
-          );
-          const nowIso = new Date().toISOString();
-          workspaceRef.current = fresh;
-          revisionRef.current = 0;
-          setWorkspace(fresh);
-          setLastSyncedAt(nowIso);
-          persistLocalSnapshot(fresh, 0, nowIso);
-          return true;
+          return false;
         } finally {
           fetchInFlightRef.current = null;
         }
@@ -652,11 +538,6 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
   );
 
   const flushMutationQueue = useCallback(async (): Promise<void> => {
-    if (!backendAvailableRef.current) {
-      pendingQueueRef.current = [];
-      persistPendingQueueToDevice();
-      return;
-    }
     if (flushingPromiseRef.current) {
       return flushingPromiseRef.current;
     }
@@ -682,14 +563,6 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
 
           if (res.status === 401) {
             handleUnauthorized();
-            return;
-          }
-
-          if (res.status === 404 || res.status === 405) {
-            backendAvailableRef.current = false;
-            pendingQueueRef.current = [];
-            persistPendingQueueToDevice();
-            setSyncError(null);
             return;
           }
 
@@ -745,21 +618,6 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
       payload: Record<string, unknown>,
       applyOptimistic: (prev: WorkspaceData) => WorkspaceData
     ) => {
-      if (!backendAvailableRef.current) {
-        setWorkspace((prev) => {
-          if (!prev) return prev;
-          const next = applyOptimistic(prev);
-          const nextRev = Math.max(0, revisionRef.current) + 1;
-          const nowIso = new Date().toISOString();
-          revisionRef.current = nextRev;
-          workspaceRef.current = next;
-          setLastSyncedAt(nowIso);
-          persistLocalSnapshot(next, nextRev, nowIso);
-          return next;
-        });
-        return;
-      }
-
       const item: QueuedMutation = {
         mutationId: makeId('mut'),
         op,
@@ -802,57 +660,10 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
 
       try {
         const res = await apiFetch('/api/auth/status', { cache: 'no-store' });
-        const rawText = await res.text();
-        let status: AuthStatusResponse | null = null;
-        try {
-          status = rawText ? (JSON.parse(rawText) as AuthStatusResponse) : null;
-        } catch {
-          status = null;
+        if (!res.ok) {
+          throw new Error('Auth status failed');
         }
-
-        const restoreLocalTabSession = async () => {
-          backendAvailableRef.current = false;
-          if (!active) return;
-          let savedUsername: string | null = null;
-          try {
-            savedUsername = window.sessionStorage.getItem('alder:local-session-user:v1');
-          } catch {
-            savedUsername = null;
-          }
-          if (savedUsername) {
-            const meta = getLocalAccountMetadata(savedUsername);
-            if (meta) {
-              ownerUsernameRef.current = meta.username;
-              setAuthStatus({
-                authenticated: true,
-                needsSetup: false,
-                usesEnvCredentials: false,
-                username: meta.username,
-                displayName: meta.displayName,
-                hasRecoverySetup: meta.hasRecoverySetup,
-                recoveryQuestion: meta.recoveryQuestion,
-              });
-              setSyncError(null);
-              await fetchWorkspace(true, true);
-              return;
-            }
-          }
-          setAuthStatus({
-            authenticated: false,
-            needsSetup: false,
-            usesEnvCredentials: false,
-          });
-          setSyncError(null);
-        };
-
-        if (!res.ok || !status || typeof status.authenticated !== 'boolean') {
-          // Static-only hosting (e.g. Shared App URL returning HTTP 404/HTML for /api/*):
-          // seamlessly switch to local Web Crypto auth + local IndexedDB persistence.
-          await restoreLocalTabSession();
-          return;
-        }
-
-        backendAvailableRef.current = true;
+        const status = (await res.json()) as AuthStatusResponse;
         if (!active) return;
         ownerUsernameRef.current = status.username;
         setAuthStatus(status);
@@ -863,36 +674,12 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
           }
         }
       } catch {
-        backendAvailableRef.current = false;
         if (active) {
-          let savedUsername: string | null = null;
-          try {
-            savedUsername = window.sessionStorage.getItem('alder:local-session-user:v1');
-          } catch {
-            savedUsername = null;
-          }
-          const meta = savedUsername ? getLocalAccountMetadata(savedUsername) : null;
-          if (meta) {
-            ownerUsernameRef.current = meta.username;
-            setAuthStatus({
-              authenticated: true,
-              needsSetup: false,
-              usesEnvCredentials: false,
-              username: meta.username,
-              displayName: meta.displayName,
-              hasRecoverySetup: meta.hasRecoverySetup,
-              recoveryQuestion: meta.recoveryQuestion,
-            });
-            setSyncError(null);
-            await fetchWorkspace(true, true);
-          } else {
-            setAuthStatus({
-              authenticated: false,
-              needsSetup: false,
-              usesEnvCredentials: false,
-            });
-            setSyncError(null);
-          }
+          setAuthStatus({
+            authenticated: false,
+            needsSetup: false,
+            usesEnvCredentials: false,
+          });
         }
       } finally {
         if (active) setIsLoading(false);
@@ -1012,20 +799,16 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
       }
     };
 
-    if (backendAvailableRef.current) {
-      void connectStream();
-    }
+    void connectStream();
 
     const handleVisibilityOrFocus = () => {
-      if (document.visibilityState === 'visible' && backendAvailableRef.current) {
+      if (document.visibilityState === 'visible') {
         void flushMutationQueue().then(() => fetchWorkspace(false, true).catch(() => undefined));
       }
     };
 
     const handleOnline = () => {
-      if (backendAvailableRef.current) {
-        void flushMutationQueue().then(() => fetchWorkspace(false, true).catch(() => undefined));
-      }
+      void flushMutationQueue().then(() => fetchWorkspace(false, true).catch(() => undefined));
     };
 
     window.addEventListener('focus', handleVisibilityOrFocus);
@@ -1118,39 +901,6 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
       recoveryQuestion?: string;
       recoveryAnswer?: string;
     }) => {
-      const completeLocalRegister = async () => {
-        backendAvailableRef.current = false;
-        const localRes = await registerLocalAccount(params);
-        if (!localRes.ok || !localRes.username) {
-          return { ok: false, error: localRes.error ?? 'Unable to create account.' };
-        }
-        tokenRef.current = null;
-        ownerUsernameRef.current = localRes.username;
-        try {
-          window.sessionStorage.setItem('alder:local-session-user:v1', localRes.username);
-        } catch {
-          // Ignore storage restrictions
-        }
-        revisionRef.current = -1;
-        workspaceRef.current = null;
-        setPendingRecoveryCode(localRes.recoveryCode ?? null);
-        setAuthStatus({
-          authenticated: true,
-          needsSetup: false,
-          usesEnvCredentials: false,
-          username: localRes.username,
-          displayName: localRes.displayName,
-          hasRecoverySetup: true,
-          recoveryQuestion: localRes.recoveryQuestion,
-        });
-        await fetchWorkspace(true, true);
-        return { ok: true, recoveryCode: localRes.recoveryCode };
-      };
-
-      if (!backendAvailableRef.current) {
-        return completeLocalRegister();
-      }
-
       try {
         const res = await apiFetch('/api/auth/register', {
           method: 'POST',
@@ -1166,9 +916,6 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
           recoveryQuestion?: string;
           error?: string;
         }>(res);
-        if (res.status === 404 || res.status === 405 || (res.ok && !data)) {
-          return completeLocalRegister();
-        }
         if (!res.ok || !data?.authenticated) {
           return {
             ok: false,
@@ -1194,7 +941,10 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
         await fetchWorkspace(true, true);
         return { ok: true, recoveryCode: data.recoveryCode };
       } catch {
-        return completeLocalRegister();
+        return {
+          ok: false,
+          error: 'Unable to reach authentication server. Check your connection and try again.',
+        };
       }
     },
     [apiFetch, fetchWorkspace]
@@ -1209,48 +959,6 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
 
   const signIn = useCallback(
     async (username: string, password: string, options?: { deferUnlock?: boolean }) => {
-      const completeLocalSignIn = async () => {
-        backendAvailableRef.current = false;
-        const localRes = await verifyLocalLogin(username, password);
-        if (!localRes.ok || !localRes.username) {
-          return { ok: false, error: localRes.error ?? 'Invalid username or password.' };
-        }
-        tokenRef.current = null;
-        ownerUsernameRef.current = localRes.username;
-        try {
-          window.sessionStorage.setItem('alder:local-session-user:v1', localRes.username);
-        } catch {
-          // Ignore storage restrictions
-        }
-        revisionRef.current = -1;
-        workspaceRef.current = null;
-        const nextStatus: AuthStatusResponse = {
-          authenticated: true,
-          needsSetup: false,
-          usesEnvCredentials: false,
-          username: localRes.username,
-          displayName: localRes.displayName,
-          hasRecoverySetup: localRes.hasRecoverySetup,
-          recoveryQuestion: localRes.recoveryQuestion,
-        };
-        if (options?.deferUnlock) {
-          pendingAuthStatusRef.current = nextStatus;
-        } else {
-          pendingAuthStatusRef.current = null;
-          setAuthStatus(nextStatus);
-        }
-        await fetchWorkspace(true, true);
-        return {
-          ok: true,
-          username: localRes.username,
-          displayName: localRes.displayName,
-        };
-      };
-
-      if (!backendAvailableRef.current) {
-        return completeLocalSignIn();
-      }
-
       try {
         const res = await apiFetch('/api/auth/login', {
           method: 'POST',
@@ -1265,9 +973,6 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
           recoveryQuestion?: string;
           error?: string;
         }>(res);
-        if (res.status === 404 || res.status === 405 || (res.ok && !data)) {
-          return completeLocalSignIn();
-        }
         if (!res.ok || !data?.authenticated) {
           let fallbackError = 'Unable to sign in. Please refresh and try again.';
           if (res.status === 401) {
@@ -1313,7 +1018,10 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
           displayName: data.displayName,
         };
       } catch {
-        return completeLocalSignIn();
+        return {
+          ok: false,
+          error: 'Unable to reach authentication server. Check your connection and try again.',
+        };
       }
     },
     [apiFetch, fetchWorkspace, flushMutationQueue]
@@ -1321,9 +1029,6 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
 
   const fetchRecoveryOptions = useCallback(
     async (username: string) => {
-      if (!backendAvailableRef.current) {
-        return getLocalRecoveryOptions(username);
-      }
       try {
         const res = await apiFetch('/api/auth/recovery-options', {
           method: 'POST',
@@ -1336,10 +1041,6 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
           hasRecoveryCode?: boolean;
           error?: string;
         }>(res);
-        if (res.status === 404 || res.status === 405 || (res.ok && !data)) {
-          backendAvailableRef.current = false;
-          return getLocalRecoveryOptions(username);
-        }
         if (!res.ok || !data) {
           return {
             ok: false,
@@ -1354,8 +1055,10 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
           hasRecoveryCode: data.hasRecoveryCode,
         };
       } catch {
-        backendAvailableRef.current = false;
-        return getLocalRecoveryOptions(username);
+        return {
+          ok: false,
+          error: 'Unable to reach authentication server.',
+        };
       }
     },
     [apiFetch]
@@ -1369,38 +1072,6 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
       recoveryCode?: string;
       newPassword: string;
     }) => {
-      const completeLocalReset = async () => {
-        backendAvailableRef.current = false;
-        const localRes = await resetLocalPassword(params);
-        if (!localRes.ok || !localRes.username) {
-          return { ok: false, error: localRes.error ?? 'Unable to reset password.' };
-        }
-        tokenRef.current = null;
-        ownerUsernameRef.current = localRes.username;
-        try {
-          window.sessionStorage.setItem('alder:local-session-user:v1', localRes.username);
-        } catch {
-          // Ignore storage restrictions
-        }
-        revisionRef.current = -1;
-        workspaceRef.current = null;
-        setAuthStatus({
-          authenticated: true,
-          needsSetup: false,
-          usesEnvCredentials: false,
-          username: localRes.username,
-          displayName: localRes.displayName,
-          hasRecoverySetup: localRes.hasRecoverySetup,
-          recoveryQuestion: localRes.recoveryQuestion,
-        });
-        await fetchWorkspace(true, true);
-        return { ok: true };
-      };
-
-      if (!backendAvailableRef.current) {
-        return completeLocalReset();
-      }
-
       try {
         const res = await apiFetch('/api/auth/reset-password', {
           method: 'POST',
@@ -1415,9 +1086,6 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
           recoveryQuestion?: string;
           error?: string;
         }>(res);
-        if (res.status === 404 || res.status === 405 || (res.ok && !data)) {
-          return completeLocalReset();
-        }
         if (!res.ok || !data?.authenticated) {
           return {
             ok: false,
@@ -1440,7 +1108,10 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
         await fetchWorkspace(true, true);
         return { ok: true };
       } catch {
-        return completeLocalReset();
+        return {
+          ok: false,
+          error: 'Unable to reach authentication server.',
+        };
       }
     },
     [apiFetch, fetchWorkspace]
@@ -1448,9 +1119,7 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
 
   const signOut = useCallback(async () => {
     try {
-      if (backendAvailableRef.current) {
-        await apiFetch('/api/auth/logout', { method: 'POST' });
-      }
+      await apiFetch('/api/auth/logout', { method: 'POST' });
     } catch {
       // Ignore network errors during sign-out cleanup
     } finally {
@@ -1459,11 +1128,6 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
       pendingQueueRef.current = [];
       revisionRef.current = -1;
       workspaceRef.current = null;
-      try {
-        window.sessionStorage.removeItem('alder:local-session-user:v1');
-      } catch {
-        // Ignore storage restrictions
-      }
       setWorkspace(null);
       setLastSyncedAt(null);
       setSyncError(null);
@@ -1486,20 +1150,12 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
 
   const changePassword = useCallback(
     async (currentPassword: string, newPassword: string) => {
-      const activeUser = ownerUsernameRef.current || 'charan';
-      if (!backendAvailableRef.current) {
-        return changeLocalPassword(activeUser, currentPassword, newPassword);
-      }
       try {
         const res = await apiFetch('/api/auth/password', {
           method: 'POST',
           body: JSON.stringify({ currentPassword, newPassword }),
         });
         const data = await parseJsonSafe<{ ok?: boolean; token?: string; error?: string }>(res);
-        if (res.status === 404 || res.status === 405 || (res.ok && !data)) {
-          backendAvailableRef.current = false;
-          return changeLocalPassword(activeUser, currentPassword, newPassword);
-        }
         if (!res.ok || !data?.ok) {
           return { ok: false, error: data?.error ?? 'Could not update password.' };
         }
@@ -1508,7 +1164,7 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
         }
         return { ok: true };
       } catch {
-        return changeLocalPassword(activeUser, currentPassword, newPassword);
+        return { ok: false, error: 'Unable to reach authentication server.' };
       }
     },
     [apiFetch]
@@ -1521,26 +1177,6 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
       recoveryAnswer?: string;
       regenerateRecoveryCode?: boolean;
     }) => {
-      const activeUser = ownerUsernameRef.current || 'charan';
-      const applyLocal = async () => {
-        backendAvailableRef.current = false;
-        const localRes = await updateLocalRecoverySettings(activeUser, params);
-        if (!localRes.ok) return localRes;
-        setAuthStatus((prev) =>
-          prev
-            ? {
-                ...prev,
-                hasRecoverySetup: true,
-                recoveryQuestion: localRes.recoveryQuestion ?? prev.recoveryQuestion,
-              }
-            : prev
-        );
-        return localRes;
-      };
-
-      if (!backendAvailableRef.current) {
-        return applyLocal();
-      }
       try {
         const res = await apiFetch('/api/auth/recovery-settings', {
           method: 'POST',
@@ -1553,9 +1189,6 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
           hasRecoverySetup?: boolean;
           error?: string;
         }>(res);
-        if (res.status === 404 || res.status === 405 || (res.ok && !data)) {
-          return applyLocal();
-        }
         if (!res.ok || !data?.ok) {
           return { ok: false, error: data?.error ?? 'Could not update recovery settings.' };
         }
@@ -1574,7 +1207,7 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
           recoveryQuestion: data.recoveryQuestion,
         };
       } catch {
-        return applyLocal();
+        return { ok: false, error: 'Unable to reach authentication server.' };
       }
     },
     [apiFetch]
@@ -1912,11 +1545,6 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
         setLastSyncedAt(nowIso);
         persistLocalSnapshot(targetWorkspace, nextRev, nowIso);
 
-        if (!backendAvailableRef.current) {
-          setSyncError(null);
-          return true;
-        }
-
         const res = await apiFetch('/api/workspace', {
           method: 'PUT',
           body: JSON.stringify({
@@ -1927,11 +1555,6 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
         if (res.status === 401) {
           handleUnauthorized();
           return false;
-        }
-        if (res.status === 404 || res.status === 405) {
-          backendAvailableRef.current = false;
-          setSyncError(null);
-          return true;
         }
         if (!res.ok) {
           setSyncError('Saved locally on this device, but could not push to the server.');
@@ -1952,28 +1575,9 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
   const clearAllWorkspaceData = useCallback(async () => {
     pendingQueueRef.current = [];
     persistPendingQueueToDevice();
-    if (!backendAvailableRef.current) {
-      runLocalEngine((draft) => {
-        const currentName = draft.workspace.profile.name || 'Personal Ledger';
-        const currentEmail = draft.workspace.profile.email || '';
-        draft.workspace = createEmptyWorkspace(currentName, currentEmail);
-      });
-      setSyncError(null);
-      return;
-    }
     const res = await apiFetch('/api/workspace/clear', { method: 'POST' });
     if (res.status === 401) {
       handleUnauthorized();
-      return;
-    }
-    if (res.status === 404 || res.status === 405) {
-      backendAvailableRef.current = false;
-      runLocalEngine((draft) => {
-        const currentName = draft.workspace.profile.name || 'Personal Ledger';
-        const currentEmail = draft.workspace.profile.email || '';
-        draft.workspace = createEmptyWorkspace(currentName, currentEmail);
-      });
-      setSyncError(null);
       return;
     }
     if (res.ok) {
@@ -1981,32 +1585,10 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
       applyServerSnapshot(data, true);
       setSyncError(null);
     }
-  }, [apiFetch, applyServerSnapshot, handleUnauthorized, persistPendingQueueToDevice, runLocalEngine]);
+  }, [apiFetch, applyServerSnapshot, handleUnauthorized, persistPendingQueueToDevice]);
 
   const runLoanApi = useCallback(
-    async (
-      url: string,
-      method: string,
-      body: unknown,
-      localExecutor: () => LoanRecord | void
-    ): Promise<LoanActionResult> => {
-      const executeLocally = (): LoanActionResult => {
-        try {
-          const res = localExecutor();
-          setSyncError(null);
-          return { ok: true, loan: res ?? undefined };
-        } catch (err) {
-          if (err instanceof LoanTransactionError) {
-            return { ok: false, error: err.message };
-          }
-          return { ok: false, error: 'Unable to complete loan transaction.' };
-        }
-      };
-
-      if (!backendAvailableRef.current) {
-        return executeLocally();
-      }
-
+    async (url: string, method: string, body?: unknown): Promise<LoanActionResult> => {
       try {
         await flushMutationQueue();
         const res = await apiFetch(url, {
@@ -2017,122 +1599,66 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
           handleUnauthorized();
           return { ok: false, error: 'Session expired. Please sign in again.' };
         }
-        if (res.status === 404 || res.status === 405) {
-          backendAvailableRef.current = false;
-          return executeLocally();
-        }
-        const data = await parseJsonSafe<
-          WorkspaceApiPayload & { loan?: LoanRecord; error?: string }
-        >(res);
-        if (!res.ok || !data?.workspace) {
-          return { ok: false, error: data?.error ?? 'Operation could not be completed.' };
+        const data = (await res.json()) as WorkspaceApiPayload & {
+          loan?: LoanRecord;
+          error?: string;
+        };
+        if (!res.ok) {
+          return { ok: false, error: data.error ?? 'Operation could not be completed.' };
         }
         applyServerSnapshot(data);
         setSyncError(null);
         return { ok: true, loan: data.loan };
       } catch {
-        return executeLocally();
+        return { ok: false, error: 'Unable to reach server for loan update. Please retry.' };
       }
     },
     [apiFetch, applyServerSnapshot, flushMutationQueue, handleUnauthorized]
   );
 
   const createLoan = useCallback(
-    (input: CreateLoanInput) =>
-      runLoanApi('/api/loans', 'POST', input, () =>
-        runLocalEngine((draft) =>
-          createLoanTx(draft, input as Parameters<typeof createLoanTx>[1])
-        )
-      ),
-    [runLoanApi, runLocalEngine]
+    (input: CreateLoanInput) => runLoanApi('/api/loans', 'POST', input),
+    [runLoanApi]
   );
 
   const updateLoan = useCallback(
     (loanId: string, input: UpdateLoanInput) =>
-      runLoanApi(`/api/loans/${encodeURIComponent(loanId)}`, 'PUT', input, () =>
-        runLocalEngine((draft) =>
-          updateLoanTx(draft, loanId, input as Parameters<typeof updateLoanTx>[2])
-        )
-      ),
-    [runLoanApi, runLocalEngine]
+      runLoanApi(`/api/loans/${encodeURIComponent(loanId)}`, 'PUT', input),
+    [runLoanApi]
   );
 
   const deleteLoan = useCallback(
     (loanId: string, keepTransactions = false) =>
       runLoanApi(
         `/api/loans/${encodeURIComponent(loanId)}?keepTransactions=${keepTransactions ? 'true' : 'false'}`,
-        'DELETE',
-        undefined,
-        () => {
-          runLocalEngine((draft) => deleteLoanTx(draft, loanId, !keepTransactions));
-        }
+        'DELETE'
       ),
-    [runLoanApi, runLocalEngine]
+    [runLoanApi]
   );
 
   const recordLoanPayment = useCallback(
     (loanId: string, input: RecordLoanPaymentInput) =>
-      runLoanApi(`/api/loans/${encodeURIComponent(loanId)}/payments`, 'POST', input, () =>
-        runLocalEngine((draft) =>
-          recordLoanPaymentTx(
-            draft,
-            loanId,
-            input as Parameters<typeof recordLoanPaymentTx>[2]
-          ).loan
-        )
-      ),
-    [runLoanApi, runLocalEngine]
+      runLoanApi(`/api/loans/${encodeURIComponent(loanId)}/payments`, 'POST', input),
+    [runLoanApi]
   );
 
   const deleteLoanPayment = useCallback(
     (loanId: string, paymentId: string) =>
       runLoanApi(
         `/api/loans/${encodeURIComponent(loanId)}/payments/${encodeURIComponent(paymentId)}`,
-        'DELETE',
-        undefined,
-        () => runLocalEngine((draft) => deleteLoanPaymentTx(draft, loanId, paymentId))
+        'DELETE'
       ),
-    [runLoanApi, runLocalEngine]
+    [runLoanApi]
   );
 
   const adjustLoanBalance = useCallback(
     (loanId: string, input: AdjustLoanBalanceInput) =>
-      runLoanApi(`/api/loans/${encodeURIComponent(loanId)}/adjust`, 'POST', input, () =>
-        runLocalEngine((draft) =>
-          adjustLoanBalanceTx(
-            draft,
-            loanId,
-            input as Parameters<typeof adjustLoanBalanceTx>[2]
-          )
-        )
-      ),
-    [runLoanApi, runLocalEngine]
+      runLoanApi(`/api/loans/${encodeURIComponent(loanId)}/adjust`, 'POST', input),
+    [runLoanApi]
   );
 
   const runSalaryApi = useCallback(
-    async (
-      url: string,
-      method: string,
-      body: unknown,
-      localExecutor: () => { record?: SalaryRecord; salaryConfig?: SalaryConfig } | void
-    ): Promise<SalaryActionResult> => {
-      const executeLocally = (): SalaryActionResult => {
-        try {
-          const out = localExecutor() ?? {};
-          setSyncError(null);
-          return { ok: true, record: out.record, salaryConfig: out.salaryConfig };
-        } catch (err) {
-          if (err instanceof SalaryTransactionError) {
-            return { ok: false, error: err.message };
-          }
-          return { ok: false, error: 'Unable to complete salary or recurring expense update.' };
-        }
-      };
-
-      if (!backendAvailableRef.current) {
-        return executeLocally();
-      }
-
+    async (url: string, method: string, body?: unknown): Promise<SalaryActionResult> => {
       try {
         await flushMutationQueue();
         const res = await apiFetch(url, {
@@ -2143,48 +1669,35 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
           handleUnauthorized();
           return { ok: false, error: 'Session expired. Please sign in again.' };
         }
-        if (res.status === 404 || res.status === 405) {
-          backendAvailableRef.current = false;
-          return executeLocally();
-        }
-        const data = await parseJsonSafe<
-          WorkspaceApiPayload & {
-            record?: SalaryRecord;
-            salaryConfig?: SalaryConfig;
-            error?: string;
-          }
-        >(res);
-        if (!res.ok || !data?.workspace) {
-          return { ok: false, error: data?.error ?? 'Operation could not be completed.' };
+        const data = (await res.json()) as WorkspaceApiPayload & {
+          record?: SalaryRecord;
+          salaryConfig?: SalaryConfig;
+          error?: string;
+        };
+        if (!res.ok) {
+          return { ok: false, error: data.error ?? 'Operation could not be completed.' };
         }
         applyServerSnapshot(data);
         setSyncError(null);
         return { ok: true, record: data.record, salaryConfig: data.salaryConfig };
       } catch {
-        return executeLocally();
+        return {
+          ok: false,
+          error: 'Unable to reach server for salary or recurring expense update. Please retry.',
+        };
       }
     },
     [apiFetch, applyServerSnapshot, flushMutationQueue, handleUnauthorized]
   );
 
   const saveSalaryConfig = useCallback(
-    (input: SaveSalaryConfigInput) =>
-      runSalaryApi('/api/salary/config', 'PUT', input, () => ({
-        salaryConfig: runLocalEngine((draft) =>
-          saveSalaryConfigTx(draft, input as Parameters<typeof saveSalaryConfigTx>[1])
-        ),
-      })),
-    [runSalaryApi, runLocalEngine]
+    (input: SaveSalaryConfigInput) => runSalaryApi('/api/salary/config', 'PUT', input),
+    [runSalaryApi]
   );
 
   const upsertSalaryRecord = useCallback(
-    (input: UpsertSalaryRecordInput) =>
-      runSalaryApi('/api/salary/records', 'POST', input, () => ({
-        record: runLocalEngine((draft) =>
-          upsertSalaryRecordTx(draft, input as Parameters<typeof upsertSalaryRecordTx>[1])
-        ),
-      })),
-    [runSalaryApi, runLocalEngine]
+    (input: UpsertSalaryRecordInput) => runSalaryApi('/api/salary/records', 'POST', input),
+    [runSalaryApi]
   );
 
   const markSalaryReceived = useCallback(
@@ -2192,26 +1705,15 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
       runSalaryApi(
         `/api/salary/records/${encodeURIComponent(recordId)}/mark-received`,
         'POST',
-        input ?? {},
-        () => ({
-          record: runLocalEngine((draft) =>
-            markSalaryReceivedTx(
-              draft,
-              recordId,
-              (input ?? {}) as Parameters<typeof markSalaryReceivedTx>[2]
-            )
-          ),
-        })
+        input ?? {}
       ),
-    [runSalaryApi, runLocalEngine]
+    [runSalaryApi]
   );
 
   const deleteSalaryRecord = useCallback(
     (recordId: string) =>
-      runSalaryApi(`/api/salary/records/${encodeURIComponent(recordId)}`, 'DELETE', undefined, () => {
-        runLocalEngine((draft) => deleteSalaryRecordTx(draft, recordId));
-      }),
-    [runSalaryApi, runLocalEngine]
+      runSalaryApi(`/api/salary/records/${encodeURIComponent(recordId)}`, 'DELETE'),
+    [runSalaryApi]
   );
 
   const recordRecurringForMonth = useCallback(
@@ -2219,24 +1721,14 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
       runSalaryApi(
         `/api/recurring/${encodeURIComponent(subscriptionId)}/record-month`,
         'POST',
-        { monthKey, date },
-        () => {
-          runLocalEngine((draft) =>
-            recordRecurringForMonthTx(draft, subscriptionId, { monthKey, date })
-          );
-        }
+        { monthKey, date }
       ),
-    [runSalaryApi, runLocalEngine]
+    [runSalaryApi]
   );
 
   const manualFundsCorrection = useCallback(
-    (input: ManualFundsCorrectionInput) =>
-      runLoanApi('/api/loans/funds-correction', 'POST', input, () => {
-        runLocalEngine((draft) =>
-          manualFundsCorrectionTx(draft, input as Parameters<typeof manualFundsCorrectionTx>[1])
-        );
-      }),
-    [runLoanApi, runLocalEngine]
+    (input: ManualFundsCorrectionInput) => runLoanApi('/api/loans/funds-correction', 'POST', input),
+    [runLoanApi]
   );
 
   const value = useMemo<FinanceContextValue>(
