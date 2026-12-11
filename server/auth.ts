@@ -116,7 +116,12 @@ function verifyAgainstCredential(
       Buffer.from(cleanUser.toLowerCase(), 'utf8'),
       Buffer.from(cred.username.toLowerCase(), 'utf8')
     );
-  const passMatch = verifyPasswordScrypt(passwordInput, cred.salt, cred.passwordHash);
+  const trimmedPassword = passwordInput.trim();
+  const passMatch =
+    verifyPasswordScrypt(passwordInput, cred.salt, cred.passwordHash) ||
+    (trimmedPassword !== passwordInput &&
+      trimmedPassword.length > 0 &&
+      verifyPasswordScrypt(trimmedPassword, cred.salt, cred.passwordHash));
   return userMatch && passMatch;
 }
 
@@ -129,8 +134,12 @@ export function verifyOwnerLogin(usernameInput: string, passwordInput: string): 
 
   const db = readDb();
 
-  // 1. If the owner has rotated their password in Settings, verify against the stored scrypt hash
-  if (db.owner && db.owner.username.toLowerCase() === CONFIGURED_OWNER_HASH.username.toLowerCase()) {
+  // 1. If the owner explicitly rotated their password in Settings, verify against that stored scrypt hash
+  if (
+    db.owner &&
+    db.owner.rotatedByOwner === true &&
+    db.owner.username.toLowerCase() === CONFIGURED_OWNER_HASH.username.toLowerCase()
+  ) {
     if (verifyAgainstCredential(cleanUser, passwordInput, db.owner)) {
       return { ok: true, username: db.owner.username };
     }

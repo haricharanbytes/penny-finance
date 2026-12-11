@@ -11,6 +11,7 @@ export interface StoredOwnerCredential {
   passwordHash: string;
   createdAt: string;
   updatedAt: string;
+  rotatedByOwner?: boolean;
 }
 
 export interface StoredSession {

@@ -185,7 +185,9 @@ async function startServer() {
 
     const db = readDb();
     const activeOwner =
-      db.owner && db.owner.username.toLowerCase() === getConfiguredOwnerHash().username.toLowerCase()
+      db.owner &&
+      db.owner.rotatedByOwner === true &&
+      db.owner.username.toLowerCase() === getConfiguredOwnerHash().username.toLowerCase()
         ? db.owner
         : getConfiguredOwnerHash();
 
@@ -203,6 +205,7 @@ async function startServer() {
       passwordHash: newHash,
       createdAt: db.owner?.createdAt ?? nowIso,
       updatedAt: nowIso,
+      rotatedByOwner: true,
     };
     writeDb(db);
 
