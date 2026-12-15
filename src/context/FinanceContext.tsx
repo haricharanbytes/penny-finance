@@ -170,17 +170,27 @@ interface QueuedMutation {
   applyOptimistic: (prev: WorkspaceData) => WorkspaceData;
 }
 
+export type SaveStatus = 'idle' | 'saving' | 'saved' | 'error';
+export type StorageMode = 'remote_kv' | 'local_disk' | 'ephemeral_tmp';
+
 interface WorkspaceApiPayload {
   workspace: WorkspaceData;
   revision?: number;
   updatedAt?: string;
   duplicate?: boolean;
+  confirmed?: boolean;
+  storageMode?: StorageMode;
 }
 
 interface FinanceContextValue {
   authStatus: AuthStatusResponse | null;
   workspace: WorkspaceData | null;
   isLoading: boolean;
+  sessionBootstrapError: string | null;
+  retrySessionCheck: () => Promise<void>;
+  saveStatus: SaveStatus;
+  pendingSaveCount: number;
+  storageMode: StorageMode | null;
   syncError: string | null;
   lastSyncedAt: string | null;
   isPersistentStorageGranted: boolean;
@@ -301,6 +311,10 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
   const [authStatus, setAuthStatus] = useState<AuthStatusResponse | null>(null);
   const [workspace, setWorkspace] = useState<WorkspaceData | null>(null);
   const [isLoading, setIsLoading] = useState(true);
+  const [sessionBootstrapError, setSessionBootstrapError] = useState<string | null>(null);
+  const [saveStatus, setSaveStatus] = useState<SaveStatus>('idle');
+  const [pendingSaveCount, setPendingSaveCount] = useState(0);
+  const [storageMode, setStorageMode] = useState<StorageMode | null>(null);
   const [syncError, setSyncError] = useState<string | null>(null);
   const [lastSyncedAt, setLastSyncedAt] = useState<string | null>(null);
   const [isPersistentStorageGranted, setIsPersistentStorageGranted] = useState(false);
@@ -318,9 +332,14 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
   const clientIdRef = useRef<string>(makeId('dev'));
   const revisionRef = useRef<number>(-1);
   const pendingQueueRef = useRef<QueuedMutation[]>([]);
+  const inFlightDirectSavesRef = useRef<number>(0);
   const flushingPromiseRef = useRef<Promise<void> | null>(null);
   const retryTimerRef = useRef<number | null>(null);
   const fetchInFlightRef = useRef<Promise<boolean> | null>(null);
+
+  const updatePendingCounter = useCallback(() => {
+    setPendingSaveCount(pendingQueueRef.current.length + inFlightDirectSavesRef.current);
+  }, []);
 
   useEffect(() => {
     workspaceRef.current = workspace;
@@ -373,14 +392,20 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
   const handleUnauthorized = useCallback(() => {
     tokenRef.current = null;
     pendingQueueRef.current = [];
+    inFlightDirectSavesRef.current = 0;
     revisionRef.current = -1;
     setWorkspace(null);
     setLastSyncedAt(null);
+    setSaveStatus('idle');
+    setPendingSaveCount(0);
     setAuthStatus((prev) => (prev ? { ...prev, authenticated: false } : prev));
   }, []);
 
   const applyServerSnapshot = useCallback(
     (payload: WorkspaceApiPayload, forceApply = false) => {
+      if (payload.storageMode) {
+        setStorageMode(payload.storageMode);
+      }
       const incomingRev =
         typeof payload.revision === 'number' && Number.isInteger(payload.revision)
           ? payload.revision
@@ -551,6 +576,8 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
     const runner = (async () => {
       while (pendingQueueRef.current.length > 0) {
         const nextItem = pendingQueueRef.current[0];
+        setSaveStatus('saving');
+        updatePendingCounter();
         try {
           const res = await apiFetch('/api/workspace/mutate', {
             method: 'POST',
@@ -570,25 +597,40 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
           if (res.status >= 400 && res.status < 500) {
             pendingQueueRef.current.shift();
             persistPendingQueueToDevice();
-            let errMsg = 'Could not save your latest change.';
+            updatePendingCounter();
+            let errMsg = 'Could not save your latest change to the database.';
             try {
               const errData = (await res.json()) as { error?: string };
               if (errData.error) errMsg = errData.error;
             } catch {
               // Ignore parse failure
             }
+            setSaveStatus('error');
             setSyncError(errMsg);
             await fetchWorkspace(true, false).catch(() => undefined);
             continue;
           }
 
           if (!res.ok) {
-            throw new Error('Server temporarily unavailable');
+            let errMsg = 'Database did not confirm the save. Retrying automatically.';
+            try {
+              const errData = (await res.json()) as { error?: string };
+              if (errData.error) errMsg = errData.error;
+            } catch {
+              // Ignore parse failure
+            }
+            throw new Error(errMsg);
           }
 
           const data = (await res.json()) as WorkspaceApiPayload;
+          if (data.confirmed === false) {
+            throw new Error('Database did not confirm the save.');
+          }
+
           pendingQueueRef.current.shift();
           persistPendingQueueToDevice();
+          updatePendingCounter();
+
           if (
             !data.duplicate &&
             revisionRef.current > 0 &&
@@ -598,26 +640,28 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
           ) {
             const recovered = mergeWorkspaces(data.workspace, workspaceRef.current);
             const pushed = await pushRecoveredWorkspaceToServer(recovered);
-            if (pushed) {
+            if (pushed && pushed.confirmed !== false) {
               applyServerSnapshot(pushed, true);
             } else {
-              const nowIso = new Date().toISOString();
-              workspaceRef.current = recovered;
-              setWorkspace(recovered);
-              setLastSyncedAt(nowIso);
-              persistLocalSnapshot(recovered, revisionRef.current + 1, nowIso);
+              throw new Error('Unable to confirm synchronized merge with database.');
             }
           } else {
             applyServerSnapshot(data);
           }
-          if (pendingQueueRef.current.length === 0) {
+
+          if (pendingQueueRef.current.length === 0 && inFlightDirectSavesRef.current === 0) {
             setSyncError(null);
+            setSaveStatus('saved');
           }
-        } catch {
+        } catch (err) {
           persistPendingQueueToDevice();
-          setSyncError(
-            'Saved locally on this device — pending changes will sync automatically when reconnected.'
-          );
+          updatePendingCounter();
+          setSaveStatus('error');
+          const msg =
+            err instanceof Error && err.message
+              ? err.message
+              : 'Unable to confirm save with the database. Will retry automatically.';
+          setSyncError(msg);
           retryTimerRef.current = window.setTimeout(() => {
             void flushMutationQueue();
           }, 3000);
@@ -636,9 +680,9 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
     applyServerSnapshot,
     fetchWorkspace,
     handleUnauthorized,
-    persistLocalSnapshot,
     persistPendingQueueToDevice,
     pushRecoveredWorkspaceToServer,
+    updatePendingCounter,
   ]);
 
   const enqueueMutation = useCallback(
@@ -655,6 +699,8 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
       };
       pendingQueueRef.current.push(item);
       persistPendingQueueToDevice();
+      setSaveStatus('saving');
+      updatePendingCounter();
 
       setWorkspace((prev) => {
         if (!prev) return prev;
@@ -666,59 +712,140 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
       });
       void flushMutationQueue();
     },
-    [flushMutationQueue, persistLocalSnapshot, persistPendingQueueToDevice]
+    [flushMutationQueue, persistLocalSnapshot, persistPendingQueueToDevice, updatePendingCounter]
   );
 
   const syncNow = useCallback(async (): Promise<boolean> => {
     try {
+      setSaveStatus('saving');
       await flushMutationQueue();
-      return await fetchWorkspace(true, true);
+      if (pendingQueueRef.current.length > 0) {
+        setSaveStatus('error');
+        return false;
+      }
+      const ok = await fetchWorkspace(true, true);
+      if (ok && pendingQueueRef.current.length === 0) {
+        setSaveStatus('saved');
+        setSyncError(null);
+      } else if (!ok) {
+        setSaveStatus('error');
+      }
+      return ok;
     } catch {
-      setSyncError('Unable to reach the server to sync. Your data remains saved locally on this device.');
+      setSaveStatus('error');
+      setSyncError('Unable to confirm sync with the database. Please retry.');
       return false;
     }
   }, [fetchWorkspace, flushMutationQueue]);
 
-  // Initial session bootstrap & persistent storage permission request
-  useEffect(() => {
-    let active = true;
-    const bootstrap = async () => {
-      void requestBrowserPersistentStorage().then((granted) => {
-        if (active) setIsPersistentStorageGranted(granted);
-      });
-
+  const verifySessionOnLoad = useCallback(async (isInitialBoot = false): Promise<void> => {
+    const retryDelaysMs = isInitialBoot ? [450, 1100] : [];
+    for (let attempt = 0; attempt <= retryDelaysMs.length; attempt += 1) {
       try {
         const res = await apiFetch('/api/auth/status', { cache: 'no-store' });
-        if (!res.ok) {
-          throw new Error('Auth status failed');
-        }
-        const status = (await res.json()) as AuthStatusResponse;
-        if (!active) return;
-        ownerUsernameRef.current = status.username;
-        setAuthStatus(status);
-        if (status.authenticated) {
-          await fetchWorkspace(true, true);
-          if (pendingQueueRef.current.length > 0) {
-            void flushMutationQueue();
-          }
-        }
-      } catch {
-        if (active) {
+        if (res.status === 401) {
+          setSessionBootstrapError(null);
+          ownerUsernameRef.current = undefined;
           setAuthStatus({
             authenticated: false,
             needsSetup: false,
             usesEnvCredentials: false,
           });
+          setIsLoading(false);
+          return;
         }
-      } finally {
-        if (active) setIsLoading(false);
+        if (!res.ok) {
+          throw new Error(`Session check failed (HTTP ${res.status})`);
+        }
+        const status = (await res.json()) as AuthStatusResponse;
+        ownerUsernameRef.current = status.username;
+        setAuthStatus(status);
+        if (status.authenticated) {
+          const wsLoaded = await fetchWorkspace(true, true);
+          if (wsLoaded || workspaceRef.current) {
+            setSessionBootstrapError(null);
+            if (pendingQueueRef.current.length > 0) {
+              void flushMutationQueue();
+            }
+          } else {
+            setSessionBootstrapError(
+              'Your session is active, but the ledger could not be loaded yet. Retrying automatically…'
+            );
+          }
+        } else {
+          setSessionBootstrapError(null);
+        }
+        setIsLoading(false);
+        return;
+      } catch {
+        if (attempt < retryDelaysMs.length) {
+          await new Promise<void>((resolve) => {
+            window.setTimeout(resolve, retryDelaysMs[attempt]);
+          });
+          continue;
+        }
+        // Never force a logout on temporary network interruption — preserve cookie session and retry
+        setSessionBootstrapError(
+          'Unable to reach the server to verify your session. Your login is preserved—retrying automatically…'
+        );
+        setIsLoading(false);
+        return;
       }
-    };
-    bootstrap();
+    }
+  }, [apiFetch, fetchWorkspace, flushMutationQueue]);
+
+  const retrySessionCheck = useCallback(async (): Promise<void> => {
+    await verifySessionOnLoad(false);
+  }, [verifySessionOnLoad]);
+
+  // Initial session bootstrap & persistent storage permission request
+  useEffect(() => {
+    let active = true;
+    void requestBrowserPersistentStorage().then((granted) => {
+      if (active) setIsPersistentStorageGranted(granted);
+    });
+    void verifySessionOnLoad(true);
     return () => {
       active = false;
     };
-  }, [apiFetch, fetchWorkspace, flushMutationQueue]);
+  }, [verifySessionOnLoad]);
+
+  // Auto-recover session validation when connectivity returns after a temporary network interruption
+  useEffect(() => {
+    if (!sessionBootstrapError) return;
+    const handleReconnect = () => {
+      void verifySessionOnLoad(false);
+    };
+    const timer = window.setInterval(handleReconnect, 4000);
+    window.addEventListener('online', handleReconnect);
+    return () => {
+      window.clearInterval(timer);
+      window.removeEventListener('online', handleReconnect);
+    };
+  }, [sessionBootstrapError, verifySessionOnLoad]);
+
+  // Propagate explicit logout immediately across open tabs in the same browser session
+  useEffect(() => {
+    if (typeof BroadcastChannel === 'undefined') return;
+    let channel: BroadcastChannel | null = null;
+    try {
+      channel = new BroadcastChannel('alder-auth-channel');
+      channel.onmessage = (event: MessageEvent<{ type?: string; clientId?: string }>) => {
+        if (event.data?.type === 'logout' && event.data?.clientId !== clientIdRef.current) {
+          handleUnauthorized();
+        }
+      };
+    } catch {
+      channel = null;
+    }
+    return () => {
+      try {
+        channel?.close();
+      } catch {
+        // Ignore close failure
+      }
+    };
+  }, [handleUnauthorized]);
 
   // Real-time cross-device SSE listener + same-device multi-tab local sync + focus/visibility/online reconciliation
   useEffect(() => {
@@ -820,10 +947,13 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
         }
 
         if (isServerlessSync && !cancelled) {
+          const pollDelayMs = document.visibilityState === 'visible' ? 5_000 : 30_000;
           reconnectTimer = window.setTimeout(() => {
-            void fetchWorkspace(false, false).catch(() => undefined);
+            if (document.visibilityState === 'visible') {
+              void fetchWorkspace(false, false).catch(() => undefined);
+            }
             void connectStream();
-          }, 30_000);
+          }, pollDelayMs);
           return;
         }
       } catch {
@@ -1170,6 +1300,7 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
       setWorkspace(null);
       setLastSyncedAt(null);
       setSyncError(null);
+      setSessionBootstrapError(null);
       setPendingRecoveryCode(null);
       setAuthStatus((prev) =>
         prev
@@ -1184,6 +1315,15 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
           : prev
       );
       document.documentElement.classList.remove('dark');
+      if (typeof BroadcastChannel !== 'undefined') {
+        try {
+          const ch = new BroadcastChannel('alder-auth-channel');
+          ch.postMessage({ type: 'logout', clientId: clientIdRef.current });
+          ch.close();
+        } catch {
+          // Ignore channel broadcast error
+        }
+      }
     }
   }, [apiFetch]);
 
@@ -1564,6 +1704,9 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
 
   const importWorkspace = useCallback(
     async (data: WorkspaceData, mode: 'replace' | 'merge' = 'replace'): Promise<boolean> => {
+      inFlightDirectSavesRef.current += 1;
+      setSaveStatus('saving');
+      updatePendingCounter();
       try {
         await flushMutationQueue();
         const current = workspaceRef.current;
@@ -1574,15 +1717,6 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
                 ...data,
                 settings: { ...data.settings, currency: 'INR' as const },
               };
-
-        // Always save locally on this device immediately
-        const nowIso = new Date().toISOString();
-        const nextRev = Math.max(0, revisionRef.current) + 1;
-        revisionRef.current = nextRev;
-        workspaceRef.current = targetWorkspace;
-        setWorkspace(targetWorkspace);
-        setLastSyncedAt(nowIso);
-        persistLocalSnapshot(targetWorkspace, nextRev, nowIso);
 
         const res = await apiFetch('/api/workspace', {
           method: 'PUT',
@@ -1596,38 +1730,72 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
           return false;
         }
         if (!res.ok) {
-          setSyncError('Saved locally on this device, but could not push to the server.');
-          return true;
+          let errMsg = 'Database could not confirm the workspace import. Please retry.';
+          try {
+            const errData = (await res.json()) as { error?: string };
+            if (errData.error) errMsg = errData.error;
+          } catch {
+            // Ignore parse failure
+          }
+          setSaveStatus('error');
+          setSyncError(errMsg);
+          return false;
         }
         const saved = (await res.json()) as WorkspaceApiPayload;
         applyServerSnapshot(saved, true);
         setSyncError(null);
         return true;
       } catch {
-        setSyncError('Saved locally on this device — will sync across devices when reconnected.');
-        return true;
+        setSaveStatus('error');
+        setSyncError('Unable to reach the database to confirm import. Please retry.');
+        return false;
+      } finally {
+        inFlightDirectSavesRef.current = Math.max(0, inFlightDirectSavesRef.current - 1);
+        updatePendingCounter();
+        if (inFlightDirectSavesRef.current === 0 && pendingQueueRef.current.length === 0) {
+          setSaveStatus((prev) => (prev === 'error' ? 'error' : 'saved'));
+        }
       }
     },
-    [apiFetch, applyServerSnapshot, flushMutationQueue, handleUnauthorized, persistLocalSnapshot]
+    [apiFetch, applyServerSnapshot, flushMutationQueue, handleUnauthorized, updatePendingCounter]
   );
 
   const clearAllWorkspaceData = useCallback(async () => {
-    pendingQueueRef.current = [];
-    persistPendingQueueToDevice();
-    const res = await apiFetch('/api/workspace/clear', { method: 'POST' });
-    if (res.status === 401) {
-      handleUnauthorized();
-      return;
-    }
-    if (res.ok) {
+    inFlightDirectSavesRef.current += 1;
+    setSaveStatus('saving');
+    updatePendingCounter();
+    try {
+      pendingQueueRef.current = [];
+      persistPendingQueueToDevice();
+      const res = await apiFetch('/api/workspace/clear', { method: 'POST' });
+      if (res.status === 401) {
+        handleUnauthorized();
+        return;
+      }
+      if (!res.ok) {
+        setSaveStatus('error');
+        setSyncError('Database could not confirm clearing workspace data.');
+        return;
+      }
       const data = (await res.json()) as WorkspaceApiPayload;
       applyServerSnapshot(data, true);
       setSyncError(null);
+      setSaveStatus('saved');
+    } catch {
+      setSaveStatus('error');
+      setSyncError('Unable to reach the database to clear workspace data.');
+    } finally {
+      inFlightDirectSavesRef.current = Math.max(0, inFlightDirectSavesRef.current - 1);
+      updatePendingCounter();
     }
-  }, [apiFetch, applyServerSnapshot, handleUnauthorized, persistPendingQueueToDevice]);
+  }, [apiFetch, applyServerSnapshot, handleUnauthorized, persistPendingQueueToDevice, updatePendingCounter]);
 
   const runLoanApi = useCallback(
     async (url: string, method: string, body?: unknown): Promise<LoanActionResult> => {
+      inFlightDirectSavesRef.current += 1;
+      setSaveStatus('saving');
+      updatePendingCounter();
+      let succeeded = false;
       try {
         await flushMutationQueue();
         const res = await apiFetch(url, {
@@ -1642,17 +1810,30 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
           loan?: LoanRecord;
           error?: string;
         };
-        if (!res.ok) {
-          return { ok: false, error: data.error ?? 'Operation could not be completed.' };
+        if (!res.ok || data.confirmed === false) {
+          const errMsg = data.error ?? 'Database could not confirm the loan update.';
+          setSaveStatus('error');
+          setSyncError(errMsg);
+          return { ok: false, error: errMsg };
         }
         applyServerSnapshot(data);
         setSyncError(null);
+        succeeded = true;
         return { ok: true, loan: data.loan };
       } catch {
-        return { ok: false, error: 'Unable to reach server for loan update. Please retry.' };
+        const errMsg = 'Unable to reach database for loan update. Please retry.';
+        setSaveStatus('error');
+        setSyncError(errMsg);
+        return { ok: false, error: errMsg };
+      } finally {
+        inFlightDirectSavesRef.current = Math.max(0, inFlightDirectSavesRef.current - 1);
+        updatePendingCounter();
+        if (succeeded && inFlightDirectSavesRef.current === 0 && pendingQueueRef.current.length === 0) {
+          setSaveStatus('saved');
+        }
       }
     },
-    [apiFetch, applyServerSnapshot, flushMutationQueue, handleUnauthorized]
+    [apiFetch, applyServerSnapshot, flushMutationQueue, handleUnauthorized, updatePendingCounter]
   );
 
   const createLoan = useCallback(
@@ -1698,6 +1879,10 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
 
   const runSalaryApi = useCallback(
     async (url: string, method: string, body?: unknown): Promise<SalaryActionResult> => {
+      inFlightDirectSavesRef.current += 1;
+      setSaveStatus('saving');
+      updatePendingCounter();
+      let succeeded = false;
       try {
         await flushMutationQueue();
         const res = await apiFetch(url, {
@@ -1713,20 +1898,30 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
           salaryConfig?: SalaryConfig;
           error?: string;
         };
-        if (!res.ok) {
-          return { ok: false, error: data.error ?? 'Operation could not be completed.' };
+        if (!res.ok || data.confirmed === false) {
+          const errMsg = data.error ?? 'Database could not confirm the update.';
+          setSaveStatus('error');
+          setSyncError(errMsg);
+          return { ok: false, error: errMsg };
         }
         applyServerSnapshot(data);
         setSyncError(null);
+        succeeded = true;
         return { ok: true, record: data.record, salaryConfig: data.salaryConfig };
       } catch {
-        return {
-          ok: false,
-          error: 'Unable to reach server for salary or recurring expense update. Please retry.',
-        };
+        const errMsg = 'Unable to reach database for salary or recurring expense update. Please retry.';
+        setSaveStatus('error');
+        setSyncError(errMsg);
+        return { ok: false, error: errMsg };
+      } finally {
+        inFlightDirectSavesRef.current = Math.max(0, inFlightDirectSavesRef.current - 1);
+        updatePendingCounter();
+        if (succeeded && inFlightDirectSavesRef.current === 0 && pendingQueueRef.current.length === 0) {
+          setSaveStatus('saved');
+        }
       }
     },
-    [apiFetch, applyServerSnapshot, flushMutationQueue, handleUnauthorized]
+    [apiFetch, applyServerSnapshot, flushMutationQueue, handleUnauthorized, updatePendingCounter]
   );
 
   const saveSalaryConfig = useCallback(
@@ -1775,6 +1970,11 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
       authStatus,
       workspace,
       isLoading,
+      sessionBootstrapError,
+      retrySessionCheck,
+      saveStatus,
+      pendingSaveCount,
+      storageMode,
       syncError,
       lastSyncedAt,
       isPersistentStorageGranted,
@@ -1827,6 +2027,11 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
       authStatus,
       workspace,
       isLoading,
+      sessionBootstrapError,
+      retrySessionCheck,
+      saveStatus,
+      pendingSaveCount,
+      storageMode,
       syncError,
       lastSyncedAt,
       isPersistentStorageGranted,

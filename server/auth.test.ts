@@ -5,14 +5,17 @@ import os from 'node:os';
 import path from 'node:path';
 import {
   changeUserPassword,
+  clearSessionCookie,
   createSession,
   extractSessionToken,
   getAuthenticatedSession,
   getRecoveryOptionsForUsername,
   registerUserAccount,
+  requireAuth,
   requireCsrfHeader,
   resetUserPassword,
   revokeSession,
+  setSessionCookie,
   updateUserRecoverySettings,
   verifyOwnerLogin,
 } from './auth.ts';
@@ -294,9 +297,14 @@ test('signed session tokens remain valid across serverless cold starts, reject t
       } as Parameters<typeof getAuthenticatedSession>[0];
       assert.equal(getAuthenticatedSession(tamperedReq), null);
 
-      // Revoking the session invalidates it immediately
+      // Revoking the session invalidates it immediately and persists revocation to DB
       revokeSession(issuedToken);
       assert.equal(getAuthenticatedSession(req), null);
+      const dbAfterRevoke = readDb();
+      assert.ok(
+        (dbAfterRevoke.revokedSessions ?? []).length >= 1,
+        'Revoked session hash must be persisted in database state'
+      );
     });
   } finally {
     if (prevSecret === undefined) {
@@ -306,5 +314,89 @@ test('signed session tokens remain valid across serverless cold starts, reject t
     }
   }
 });
+
+test('setSessionCookie emits browser-session HttpOnly cookies without Max-Age/Expires and clearSessionCookie clears them', () => {
+  const captureSetCookie = (fn: (res: Parameters<typeof setSessionCookie>[1]) => void): string => {
+    let headerValue = '';
+    const res = {
+      setHeader(name: string, value: string) {
+        if (name.toLowerCase() === 'set-cookie') headerValue = value;
+      },
+    } as unknown as Parameters<typeof setSessionCookie>[1];
+    fn(res);
+    return headerValue;
+  };
+
+  const httpsReq = {
+    secure: true,
+    headers: { 'x-forwarded-proto': 'https' },
+  } as unknown as Parameters<typeof setSessionCookie>[0];
+  const httpsCookie = captureSetCookie((res) => setSessionCookie(httpsReq, res, 'tok-abc-123'));
+  assert.ok(httpsCookie.includes('alder_sid=tok-abc-123'));
+  assert.ok(httpsCookie.includes('HttpOnly'));
+  assert.ok(httpsCookie.includes('Secure'));
+  assert.ok(httpsCookie.includes('SameSite=None'));
+  assert.ok(httpsCookie.includes('Partitioned'));
+  assert.equal(httpsCookie.includes('Max-Age='), false, 'Session cookie must omit Max-Age');
+  assert.equal(httpsCookie.includes('Expires='), false, 'Session cookie must omit Expires');
+
+  const httpReq = {
+    secure: false,
+    headers: {},
+  } as unknown as Parameters<typeof setSessionCookie>[0];
+  const httpCookie = captureSetCookie((res) => setSessionCookie(httpReq, res, 'tok-local-456'));
+  assert.ok(httpCookie.includes('alder_sid=tok-local-456'));
+  assert.ok(httpCookie.includes('HttpOnly'));
+  assert.ok(httpCookie.includes('SameSite=Lax'));
+  assert.equal(httpCookie.includes('Max-Age='), false);
+  assert.equal(httpCookie.includes('Expires='), false);
+
+  const clearedHttps = captureSetCookie((res) => clearSessionCookie(httpsReq, res));
+  assert.ok(clearedHttps.includes('alder_sid='));
+  assert.ok(clearedHttps.includes('Max-Age=0'));
+  assert.ok(clearedHttps.includes('Expires=Thu, 01 Jan 1970 00:00:00 GMT'));
+  assert.ok(clearedHttps.includes('HttpOnly'));
+  assert.ok(clearedHttps.includes('Secure'));
+});
+
+test('requireAuth blocks unauthenticated requests with 401 and authenticates valid session cookies', () => {
+  withIsolatedDb(() => {
+    const token = createSession('charan');
+
+    // Unauthenticated request -> 401
+    let statusCode = 200;
+    let nextCalled = false;
+    const unauthReq = { headers: {} } as Parameters<typeof requireAuth>[0];
+    const mockRes = {
+      status(code: number) {
+        statusCode = code;
+        return this;
+      },
+      json() {
+        return this;
+      },
+    } as unknown as Parameters<typeof requireAuth>[1];
+
+    requireAuth(unauthReq, mockRes, () => {
+      nextCalled = true;
+    });
+    assert.equal(statusCode, 401);
+    assert.equal(nextCalled, false);
+
+    // Cookie-authenticated request -> passes and populates authUser
+    statusCode = 200;
+    nextCalled = false;
+    const authReq = {
+      headers: { cookie: `alder_sid=${encodeURIComponent(token)}` },
+    } as Parameters<typeof requireAuth>[0] & { authUser?: string };
+    requireAuth(authReq, mockRes, () => {
+      nextCalled = true;
+    });
+    assert.equal(statusCode, 200);
+    assert.equal(nextCalled, true);
+    assert.equal(authReq.authUser, 'charan');
+  });
+});
+
 
 

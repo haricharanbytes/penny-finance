@@ -4,6 +4,15 @@ import path from 'path';
 import type { WorkspaceData } from '../src/types/finance.ts';
 import { createEmptyWorkspace } from '../src/data/seedData.ts';
 import { validateWorkspaceImport } from '../src/utils/finance.ts';
+import {
+  fetchRemoteStateRaw,
+  isRemoteKvConfigured,
+  RemoteStoreError,
+  writeRemoteStateRaw,
+} from './remoteStore.ts';
+
+export { RemoteStoreError };
+export type StorageBackendMode = 'remote_kv' | 'local_disk' | 'ephemeral_tmp';
 
 export interface StoredOwnerCredential {
   username: string;
@@ -42,10 +51,16 @@ export interface UserWorkspaceSlot {
   appliedMutationIds: string[];
 }
 
+export interface RevokedSessionEntry {
+  tokenHash: string;
+  expiresAt: number;
+}
+
 export interface DatabaseState {
   owner: StoredOwnerCredential | null;
   users: StoredUserAccount[];
   sessions: StoredSession[];
+  revokedSessions?: RevokedSessionEntry[];
   // Primary/default workspace (used for legacy 'charan' account & unit tests)
   workspace: WorkspaceData;
   revision: number;
@@ -132,6 +147,7 @@ function createInitialDb(): DatabaseState {
     owner: null,
     users: [],
     sessions: [],
+    revokedSessions: [],
     workspace: createEmptyWorkspace('Personal Ledger', ''),
     revision: 0,
     updatedAt: new Date().toISOString(),
@@ -223,6 +239,78 @@ function sanitizeUsers(raw: unknown): StoredUserAccount[] {
   });
 }
 
+function parseDatabaseStateFromRaw(raw: string): DatabaseState | null {
+  try {
+    const parsed = JSON.parse(raw) as Partial<DatabaseState>;
+    const validWs = validateWorkspaceImport(parsed.workspace);
+    if (!validWs) return null;
+    const revision =
+      typeof parsed.revision === 'number' && Number.isInteger(parsed.revision) && parsed.revision >= 0
+        ? parsed.revision
+        : 0;
+    const updatedAt =
+      typeof parsed.updatedAt === 'string' && parsed.updatedAt.length > 0
+        ? parsed.updatedAt
+        : new Date().toISOString();
+    const appliedMutationIds = Array.isArray(parsed.appliedMutationIds)
+      ? parsed.appliedMutationIds
+          .filter((id): id is string => typeof id === 'string')
+          .slice(-MAX_MUTATION_HISTORY)
+      : [];
+    const revokedSessions = Array.isArray(parsed.revokedSessions)
+      ? parsed.revokedSessions.filter(
+          (item): item is RevokedSessionEntry =>
+            Boolean(item) &&
+            typeof item === 'object' &&
+            typeof (item as RevokedSessionEntry).tokenHash === 'string' &&
+            typeof (item as RevokedSessionEntry).expiresAt === 'number' &&
+            Number.isFinite((item as RevokedSessionEntry).expiresAt)
+        )
+      : [];
+    return {
+      owner: parsed.owner ?? null,
+      users: sanitizeUsers(parsed.users),
+      sessions: Array.isArray(parsed.sessions) ? parsed.sessions : [],
+      revokedSessions,
+      workspace: validWs,
+      revision,
+      updatedAt,
+      appliedMutationIds,
+      userWorkspaces: sanitizeUserWorkspaces(parsed.userWorkspaces),
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function getStorageBackendInfo(): {
+  mode: StorageBackendMode;
+  durableAcrossRedeploys: boolean;
+} {
+  if (isRemoteKvConfigured()) {
+    return { mode: 'remote_kv', durableAcrossRedeploys: true };
+  }
+  if (process.env.VERCEL) {
+    return { mode: 'ephemeral_tmp', durableAcrossRedeploys: false };
+  }
+  return { mode: 'local_disk', durableAcrossRedeploys: true };
+}
+
+export async function hydrateDbFromRemote(): Promise<void> {
+  if (!isRemoteKvConfigured()) return;
+  const raw = await fetchRemoteStateRaw();
+  if (!raw) return;
+  const parsed = parseDatabaseStateFromRaw(raw);
+  if (!parsed) return;
+  writeDb(parsed);
+}
+
+export async function flushDbToRemote(): Promise<void> {
+  if (!isRemoteKvConfigured()) return;
+  const state = readDb();
+  await writeRemoteStateRaw(JSON.stringify(state));
+}
+
 export function readDb(): DatabaseState {
   const { dataDir, dbFile } = getStoragePaths();
   ensureConfinement(dataDir, dbFile);
@@ -235,33 +323,9 @@ export function readDb(): DatabaseState {
   try {
     if (diskSig !== null && fs.existsSync(dbFile)) {
       const raw = fs.readFileSync(dbFile, 'utf8');
-      const parsed = JSON.parse(raw) as Partial<DatabaseState>;
-      const validWs = validateWorkspaceImport(parsed.workspace);
-      if (validWs) {
-        const revision =
-          typeof parsed.revision === 'number' && Number.isInteger(parsed.revision) && parsed.revision >= 0
-            ? parsed.revision
-            : 0;
-        const updatedAt =
-          typeof parsed.updatedAt === 'string' && parsed.updatedAt.length > 0
-            ? parsed.updatedAt
-            : new Date().toISOString();
-        const appliedMutationIds = Array.isArray(parsed.appliedMutationIds)
-          ? parsed.appliedMutationIds
-              .filter((id): id is string => typeof id === 'string')
-              .slice(-MAX_MUTATION_HISTORY)
-          : [];
-
-        cachedDb = {
-          owner: parsed.owner ?? null,
-          users: sanitizeUsers(parsed.users),
-          sessions: Array.isArray(parsed.sessions) ? parsed.sessions : [],
-          workspace: validWs,
-          revision,
-          updatedAt,
-          appliedMutationIds,
-          userWorkspaces: sanitizeUserWorkspaces(parsed.userWorkspaces),
-        };
+      const parsed = parseDatabaseStateFromRaw(raw);
+      if (parsed) {
+        cachedDb = parsed;
         cachedFilePath = dbFile;
         cachedStatSig = diskSig;
         return cachedDb;
@@ -323,8 +387,13 @@ export function writeDb(state: DatabaseState): void {
 export function pruneExpiredSessions(state: DatabaseState): void {
   const now = Date.now();
   const active = state.sessions.filter((s) => s.expiresAt > now);
-  if (active.length !== state.sessions.length) {
+  const activeRevoked = (state.revokedSessions ?? []).filter((r) => r.expiresAt > now);
+  const changed =
+    active.length !== state.sessions.length ||
+    activeRevoked.length !== (state.revokedSessions ?? []).length;
+  if (changed) {
     state.sessions = active;
+    state.revokedSessions = activeRevoked;
     writeDb(state);
   }
 }
@@ -374,6 +443,7 @@ export interface WorkspaceTransactionOptions {
   clientId?: string;
   mutationId?: string;
   username?: string;
+  deferNotify?: boolean;
 }
 
 export interface WorkspaceTransactionOutcome<T> {
@@ -477,12 +547,14 @@ export function runWorkspaceTransaction<T>(
 
   writeDb(draft);
 
-  notifyWorkspaceUpdated({
-    revision: nextRevision,
-    updatedAt: nextUpdatedAt,
-    clientId: options.clientId,
-    username: userKey,
-  });
+  if (!options.deferNotify) {
+    notifyWorkspaceUpdated({
+      revision: nextRevision,
+      updatedAt: nextUpdatedAt,
+      clientId: options.clientId,
+      username: userKey,
+    });
+  }
 
   return {
     result,
@@ -491,4 +563,51 @@ export function runWorkspaceTransaction<T>(
     workspace: normalizedWorkspace,
     duplicate: false,
   };
+}
+
+let durableWriteQueue: Promise<unknown> = Promise.resolve();
+
+/**
+ * Executes an atomic workspace mutation and confirms durability with the
+ * configured remote KV/Redis database (when present) before returning.
+ * Serializes concurrent writes in-process, rolls back local state if remote
+ * database confirmation fails, and only broadcasts sync events once confirmed.
+ */
+export async function runDurableWorkspaceTransaction<T>(
+  mutator: (draft: DatabaseState) => T,
+  options: WorkspaceTransactionOptions = {}
+): Promise<WorkspaceTransactionOutcome<T>> {
+  const run = async (): Promise<WorkspaceTransactionOutcome<T>> => {
+    const remoteEnabled = isRemoteKvConfigured();
+    if (remoteEnabled) {
+      await hydrateDbFromRemote();
+    }
+    const snapshotBefore = structuredClone(readDb());
+    const outcome = runWorkspaceTransaction(mutator, {
+      ...options,
+      deferNotify: remoteEnabled,
+    });
+    if (remoteEnabled && !outcome.duplicate) {
+      try {
+        await flushDbToRemote();
+      } catch (err) {
+        writeDb(snapshotBefore);
+        throw err;
+      }
+      notifyWorkspaceUpdated({
+        revision: outcome.revision,
+        updatedAt: outcome.updatedAt,
+        clientId: options.clientId,
+        username: normalizeUserKey(options.username),
+      });
+    }
+    return outcome;
+  };
+
+  const next = durableWriteQueue.then(run, run);
+  durableWriteQueue = next.then(
+    () => undefined,
+    () => undefined
+  );
+  return next;
 }

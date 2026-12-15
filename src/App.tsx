@@ -23,6 +23,10 @@ import {
   Copy,
   Check,
   KeyRound,
+  Loader2,
+  CheckCircle2,
+  AlertCircle,
+  RefreshCw,
 } from 'lucide-react';
 import { AnimatePresence, motion } from 'motion/react';
 import type { NavigationView, Transaction, TransactionType } from './types/finance';
@@ -57,18 +61,32 @@ const NAV_ITEMS: { id: NavigationView; label: string; icon: React.ComponentType<
   { id: 'settings', label: 'Settings', icon: Settings },
 ];
 
+const VALID_NAV_IDS = new Set<NavigationView>(NAV_ITEMS.map((item) => item.id));
+
+function readViewFromHash(): NavigationView {
+  if (typeof window === 'undefined') return 'dashboard';
+  const raw = window.location.hash.replace(/^#\/?/, '').trim().toLowerCase() as NavigationView;
+  return VALID_NAV_IDS.has(raw) ? raw : 'dashboard';
+}
+
 function WorkspaceShell() {
   const {
     authStatus,
     workspace,
     isLoading,
+    sessionBootstrapError,
+    retrySessionCheck,
+    saveStatus,
+    pendingSaveCount,
     syncError,
+    lastSyncedAt,
+    syncNow,
     updateSettings,
     signOut,
     pendingRecoveryCode,
     dismissRecoveryCode,
   } = useFinance();
-  const [activeView, setActiveView] = useState<NavigationView>('dashboard');
+  const [activeView, setActiveView] = useState<NavigationView>(() => readViewFromHash());
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [copiedRecoveryCode, setCopiedRecoveryCode] = useState(false);
 
@@ -77,16 +95,71 @@ function WorkspaceShell() {
   const [txDefaultDate, setTxDefaultDate] = useState<string | undefined>(undefined);
   const [txDefaultType, setTxDefaultType] = useState<TransactionType>('expense');
 
+  React.useEffect(() => {
+    const syncViewFromHash = () => {
+      setActiveView(readViewFromHash());
+    };
+    window.addEventListener('hashchange', syncViewFromHash);
+    window.addEventListener('popstate', syncViewFromHash);
+    return () => {
+      window.removeEventListener('hashchange', syncViewFromHash);
+      window.removeEventListener('popstate', syncViewFromHash);
+    };
+  }, []);
+
   if (isLoading) {
     return (
       <div className="min-h-screen bg-[#F8F8F6] dark:bg-[#111110] flex items-center justify-center">
-        <div className="text-sm text-[#78716C] dark:text-[#A8A29E]">Verifying session...</div>
+        <div className="flex items-center gap-2.5 text-sm text-[#78716C] dark:text-[#A8A29E]">
+          <Loader2 className="w-4 h-4 animate-spin" aria-hidden="true" />
+          <span>Verifying session…</span>
+        </div>
       </div>
     );
   }
 
-  if (!authStatus?.authenticated || !workspace) {
+  // Never redirect to the login page because of a temporary network interruption
+  if (sessionBootstrapError && !workspace) {
+    return (
+      <div className="min-h-screen bg-[#F8F8F6] dark:bg-[#111110] flex items-center justify-center p-6">
+        <div
+          data-testid="session-reconnect-panel"
+          role="status"
+          aria-live="polite"
+          className="max-w-md w-full p-6 rounded-2xl bg-white dark:bg-[#1A1A18] border border-[#E7E5E0] dark:border-[#2A2A27] shadow-sm space-y-4"
+        >
+          <div className="flex items-center gap-2.5 text-[#1C1917] dark:text-[#F5F5F0]">
+            <RefreshCw className="w-5 h-5 animate-spin text-[#57534E] dark:text-[#A8A29E]" aria-hidden="true" />
+            <h2 className="text-base font-semibold">Reconnecting to your session</h2>
+          </div>
+          <p className="text-sm text-[#57534E] dark:text-[#A8A29E] leading-relaxed">
+            {sessionBootstrapError}
+          </p>
+          <button
+            type="button"
+            onClick={() => void retrySessionCheck()}
+            className="w-full py-2.5 px-4 text-sm font-medium rounded-lg bg-[#1C1917] dark:bg-[#F5F5F0] text-white dark:text-[#111110] hover:bg-[#292524] dark:hover:bg-[#E7E5E0] transition-colors"
+          >
+            Retry Connection
+          </button>
+        </div>
+      </div>
+    );
+  }
+
+  if (!authStatus?.authenticated) {
     return <AuthView />;
+  }
+
+  if (!workspace) {
+    return (
+      <div className="min-h-screen bg-[#F8F8F6] dark:bg-[#111110] flex items-center justify-center">
+        <div className="flex items-center gap-2.5 text-sm text-[#78716C] dark:text-[#A8A29E]">
+          <Loader2 className="w-4 h-4 animate-spin" aria-hidden="true" />
+          <span>Restoring your ledger…</span>
+        </div>
+      </div>
+    );
   }
 
   const openAddTransaction = (defaultType: TransactionType = 'expense', dateIso?: string) => {
@@ -106,6 +179,14 @@ function WorkspaceShell() {
   const handleNavClick = (id: NavigationView) => {
     setActiveView(id);
     setMobileMenuOpen(false);
+    const nextHash = `#${id}`;
+    if (window.location.hash !== nextHash) {
+      try {
+        window.history.pushState(null, '', nextHash);
+      } catch {
+        window.location.hash = nextHash;
+      }
+    }
   };
 
   const activeNavLabel = NAV_ITEMS.find((n) => n.id === activeView)?.label ?? 'Dashboard';
@@ -255,14 +336,54 @@ function WorkspaceShell() {
             </h1>
           </div>
 
-          <button
-            type="button"
-            onClick={() => openAddTransaction('expense')}
-            className="px-3.5 py-2 text-xs font-medium rounded-lg bg-[#1C1917] dark:bg-[#F5F5F0] text-white dark:text-[#111110] hover:bg-[#292524] dark:hover:bg-[#E7E5E0] transition-colors flex items-center gap-1.5 whitespace-nowrap shrink-0"
-          >
-            <Plus className="w-3.5 h-3.5" aria-hidden="true" />
-            <span>Add Transaction</span>
-          </button>
+          <div className="flex items-center gap-2.5 sm:gap-3 shrink-0">
+            <div
+              role="status"
+              aria-live="polite"
+              data-testid="save-status-indicator"
+              data-save-status={saveStatus}
+              className="flex items-center"
+            >
+              {saveStatus === 'saving' && (
+                <span className="inline-flex items-center gap-1.5 text-xs font-medium text-[#57534E] dark:text-[#A8A29E] whitespace-nowrap">
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
+                  <span>{pendingSaveCount > 1 ? `Saving (${pendingSaveCount})…` : 'Saving…'}</span>
+                </span>
+              )}
+              {saveStatus === 'saved' && (
+                <span
+                  title={
+                    lastSyncedAt
+                      ? `Confirmed in database at ${new Date(lastSyncedAt).toLocaleTimeString()}`
+                      : 'Confirmed in database'
+                  }
+                  className="inline-flex items-center gap-1.5 text-xs font-medium text-[#15803D] dark:text-[#4ADE80] whitespace-nowrap"
+                >
+                  <CheckCircle2 className="w-3.5 h-3.5" aria-hidden="true" />
+                  <span>Saved</span>
+                </span>
+              )}
+              {saveStatus === 'error' && (
+                <button
+                  type="button"
+                  onClick={() => void syncNow()}
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-medium bg-[#FEF2F2] dark:bg-[#2B1717] border border-[#FECACA] dark:border-[#5C2626] text-[#B91C1C] dark:text-[#FCA5A5] hover:bg-[#FEE2E2] dark:hover:bg-[#3A1E1E] transition-colors whitespace-nowrap"
+                >
+                  <AlertCircle className="w-3.5 h-3.5" aria-hidden="true" />
+                  <span>Save failed · Retry</span>
+                </button>
+              )}
+            </div>
+
+            <button
+              type="button"
+              onClick={() => openAddTransaction('expense')}
+              className="px-3.5 py-2 text-xs font-medium rounded-lg bg-[#1C1917] dark:bg-[#F5F5F0] text-white dark:text-[#111110] hover:bg-[#292524] dark:hover:bg-[#E7E5E0] transition-colors flex items-center gap-1.5 whitespace-nowrap shrink-0"
+            >
+              <Plus className="w-3.5 h-3.5" aria-hidden="true" />
+              <span>Add Transaction</span>
+            </button>
+          </div>
         </header>
 
         {/* Active View Viewport */}
@@ -270,9 +391,17 @@ function WorkspaceShell() {
           {syncError && (
             <div
               role="alert"
-              className="mb-6 px-4 py-3 rounded-xl bg-[#FEF2F2] dark:bg-[#2B1717] border border-[#FECACA] dark:border-[#5C2626] text-xs text-[#B91C1C] dark:text-[#FCA5A5]"
+              className="mb-6 px-4 py-3 rounded-xl bg-[#FEF2F2] dark:bg-[#2B1717] border border-[#FECACA] dark:border-[#5C2626] text-xs text-[#B91C1C] dark:text-[#FCA5A5] flex items-center justify-between gap-3"
             >
-              {syncError}
+              <span>{syncError}</span>
+              <button
+                type="button"
+                onClick={() => void syncNow()}
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-white dark:bg-[#1A1A18] border border-[#FECACA] dark:border-[#5C2626] text-[#B91C1C] dark:text-[#FCA5A5] font-medium hover:bg-[#FEF2F2] shrink-0"
+              >
+                <RefreshCw className="w-3 h-3" aria-hidden="true" />
+                <span>Retry</span>
+              </button>
             </div>
           )}
           <AnimatePresence mode="wait">

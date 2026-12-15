@@ -59,6 +59,8 @@ export function SettingsView() {
   const [transferInput, setTransferInput] = useState('');
 
   // Keep local profile form inputs in sync when updated from another device
+  const profileSaveTimerRef = useRef<number | null>(null);
+
   useEffect(() => {
     if (!workspace) return;
     setName(workspace.profile.name);
@@ -70,6 +72,14 @@ export function SettingsView() {
     workspace?.profile.monthlyIncomeTarget,
   ]);
 
+  useEffect(() => {
+    return () => {
+      if (profileSaveTimerRef.current !== null) {
+        window.clearTimeout(profileSaveTimerRef.current);
+      }
+    };
+  }, []);
+
   if (!workspace || !authStatus) return null;
 
   const showNotice = (msg: string) => {
@@ -78,18 +88,53 @@ export function SettingsView() {
     window.setTimeout(() => setStatusMsg(null), 4000);
   };
 
+  const commitProfileIfChanged = (
+    nextName: string,
+    nextEmail: string,
+    nextTargetStr: string
+  ) => {
+    const cleanName = nextName.trim();
+    const cleanEmail = nextEmail.trim();
+    const cleanTarget = Math.max(0, Number(nextTargetStr) || 0);
+    if (cleanName.length < 2) return;
+    if (
+      cleanName === workspace.profile.name &&
+      cleanEmail === workspace.profile.email &&
+      cleanTarget === workspace.profile.monthlyIncomeTarget
+    ) {
+      return;
+    }
+    setErrorMsg(null);
+    updateProfile({
+      name: cleanName,
+      email: cleanEmail,
+      monthlyIncomeTarget: cleanTarget,
+    });
+  };
+
+  const scheduleProfileAutoSave = (
+    nextName: string,
+    nextEmail: string,
+    nextTargetStr: string
+  ) => {
+    if (profileSaveTimerRef.current !== null) {
+      window.clearTimeout(profileSaveTimerRef.current);
+    }
+    profileSaveTimerRef.current = window.setTimeout(() => {
+      commitProfileIfChanged(nextName, nextEmail, nextTargetStr);
+    }, 500);
+  };
+
   const handleProfileSave = (e: React.FormEvent) => {
     e.preventDefault();
+    if (profileSaveTimerRef.current !== null) {
+      window.clearTimeout(profileSaveTimerRef.current);
+    }
     if (name.trim().length < 2) {
       setErrorMsg('Display name must be at least 2 characters.');
       return;
     }
-    updateProfile({
-      name: name.trim(),
-      email: email.trim(),
-      monthlyIncomeTarget: Math.max(0, Number(incomeTarget) || 0),
-    });
-    showNotice('Profile preferences saved.');
+    commitProfileIfChanged(name, email, incomeTarget);
   };
 
   const handleAddCategory = (e: React.FormEvent) => {
@@ -282,7 +327,12 @@ export function SettingsView() {
               id="set-name"
               type="text"
               value={name}
-              onChange={(e) => setName(e.target.value)}
+              onChange={(e) => {
+                const v = e.target.value;
+                setName(v);
+                scheduleProfileAutoSave(v, email, incomeTarget);
+              }}
+              onBlur={() => commitProfileIfChanged(name, email, incomeTarget)}
               className="w-full px-3.5 py-2 text-sm rounded-lg bg-[#FAF9F6] dark:bg-[#141413] border border-[#D6D3D1] dark:border-[#333330] text-[#1C1917] dark:text-[#F5F5F0]"
             />
           </div>
@@ -294,7 +344,12 @@ export function SettingsView() {
               id="set-email"
               type="email"
               value={email}
-              onChange={(e) => setEmail(e.target.value)}
+              onChange={(e) => {
+                const v = e.target.value;
+                setEmail(v);
+                scheduleProfileAutoSave(name, v, incomeTarget);
+              }}
+              onBlur={() => commitProfileIfChanged(name, email, incomeTarget)}
               className="w-full px-3.5 py-2 text-sm rounded-lg bg-[#FAF9F6] dark:bg-[#141413] border border-[#D6D3D1] dark:border-[#333330] text-[#1C1917] dark:text-[#F5F5F0]"
             />
           </div>
@@ -307,17 +362,17 @@ export function SettingsView() {
               type="number"
               min="0"
               value={incomeTarget}
-              onChange={(e) => setIncomeTarget(e.target.value)}
+              onChange={(e) => {
+                const v = e.target.value;
+                setIncomeTarget(v);
+                scheduleProfileAutoSave(name, email, v);
+              }}
+              onBlur={() => commitProfileIfChanged(name, email, incomeTarget)}
               className="w-full px-3.5 py-2 text-sm font-mono tabular-nums rounded-lg bg-[#FAF9F6] dark:bg-[#141413] border border-[#D6D3D1] dark:border-[#333330] text-[#1C1917] dark:text-[#F5F5F0]"
             />
           </div>
-          <div className="sm:col-span-3 flex justify-end">
-            <button
-              type="submit"
-              className="px-4 py-2 text-xs font-medium rounded-lg bg-[#1C1917] dark:bg-[#F5F5F0] text-white dark:text-[#111110]"
-            >
-              Save Profile
-            </button>
+          <div className="sm:col-span-3 flex items-center justify-between text-xs text-[#78716C] dark:text-[#A8A29E]">
+            <span>Changes save automatically to the database and sync across your devices.</span>
           </div>
         </form>
       </section>

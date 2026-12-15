@@ -10,8 +10,8 @@ import {
 import { createEmptyWorkspace } from '../src/data/seedData.ts';
 
 const SESSION_COOKIE = 'alder_sid';
-const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7 days across devices
-const SESSION_SLIDING_WINDOW_MS = 6 * 24 * 60 * 60 * 1000; // Renew when < 6 days remaining
+const SESSION_TTL_MS = 12 * 60 * 60 * 1000; // 12-hour server-side sliding session lifetime
+const SESSION_SLIDING_WINDOW_MS = 11 * 60 * 60 * 1000; // Renew sliding lifetime on active requests
 const MAX_CONCURRENT_SESSIONS_PER_USER = 12;
 const RATE_WINDOW_MS = 15 * 60 * 1000; // 15 minutes
 const MAX_FAILED_ATTEMPTS = 15;
@@ -556,8 +556,15 @@ export function resetUserPassword(params: {
   user.passwordHash = newHash;
   user.updatedAt = nowIso;
 
-  // Revoke all previous sessions for this user
+  // Revoke all previous sessions for this user (both active list and durable revocation table)
   const userLower = user.username.toLowerCase();
+  if (!Array.isArray(db.revokedSessions)) db.revokedSessions = [];
+  for (const s of db.sessions) {
+    if (s.username.toLowerCase() === userLower) {
+      revokedSignedTokens.set(s.tokenHash, s.expiresAt);
+      db.revokedSessions.push({ tokenHash: s.tokenHash, expiresAt: s.expiresAt });
+    }
+  }
   db.sessions = db.sessions.filter((s) => s.username.toLowerCase() !== userLower);
   writeDb(db);
 
@@ -646,6 +653,13 @@ export function changeUserPassword(
   }
 
   const userLower = active.username.toLowerCase();
+  if (!Array.isArray(db.revokedSessions)) db.revokedSessions = [];
+  for (const s of db.sessions) {
+    if (s.username.toLowerCase() === userLower) {
+      revokedSignedTokens.set(s.tokenHash, s.expiresAt);
+      db.revokedSessions.push({ tokenHash: s.tokenHash, expiresAt: s.expiresAt });
+    }
+  }
   db.sessions = db.sessions.filter((s) => s.username.toLowerCase() !== userLower);
   writeDb(db);
   return { ok: true };
@@ -775,25 +789,34 @@ export function revokeSession(token: string | null): void {
   if (!token) return;
   const db = readDb();
   const targetHash = sha256Hex(token);
+  const verified = verifySignedSessionToken(token);
+  const revokeUntil = Math.max(Date.now() + SESSION_TTL_MS, verified?.expiresAt ?? 0);
   pruneRevokedSignedTokens();
-  revokedSignedTokens.set(targetHash, Date.now() + SESSION_TTL_MS);
+  revokedSignedTokens.set(targetHash, revokeUntil);
+  if (!Array.isArray(db.revokedSessions)) db.revokedSessions = [];
+  if (!db.revokedSessions.some((r) => r.tokenHash === targetHash)) {
+    db.revokedSessions.push({ tokenHash: targetHash, expiresAt: revokeUntil });
+  }
   db.sessions = db.sessions.filter((s) => s.tokenHash !== targetHash);
   writeDb(db);
 }
 
 export function revokeAllSessions(username?: string): void {
   const db = readDb();
+  if (!Array.isArray(db.revokedSessions)) db.revokedSessions = [];
   if (username) {
     const target = username.toLowerCase();
     for (const s of db.sessions) {
       if (s.username.toLowerCase() === target) {
         revokedSignedTokens.set(s.tokenHash, s.expiresAt);
+        db.revokedSessions.push({ tokenHash: s.tokenHash, expiresAt: s.expiresAt });
       }
     }
     db.sessions = db.sessions.filter((s) => s.username.toLowerCase() !== target);
   } else {
     for (const s of db.sessions) {
       revokedSignedTokens.set(s.tokenHash, s.expiresAt);
+      db.revokedSessions.push({ tokenHash: s.tokenHash, expiresAt: s.expiresAt });
     }
     db.sessions = [];
   }
@@ -837,12 +860,13 @@ function isHttpsRequest(req: Request): boolean {
 }
 
 export function setSessionCookie(req: Request, res: Response, token: string): void {
-  const maxAgeSec = Math.floor(SESSION_TTL_MS / 1000);
+  // Intentionally omit Max-Age and Expires so the browser stores a session-only cookie:
+  // it persists across page refreshes, tab reloads, and in-session navigation,
+  // and is automatically discarded when the browser session is closed.
   const secure = isHttpsRequest(req);
   const parts = [
     `${SESSION_COOKIE}=${encodeURIComponent(token)}`,
     'Path=/',
-    `Max-Age=${maxAgeSec}`,
     'HttpOnly',
   ];
   if (secure) {
@@ -855,7 +879,13 @@ export function setSessionCookie(req: Request, res: Response, token: string): vo
 
 export function clearSessionCookie(req: Request, res: Response): void {
   const secure = isHttpsRequest(req);
-  const parts = [`${SESSION_COOKIE}=`, 'Path=/', 'Max-Age=0', 'HttpOnly'];
+  const parts = [
+    `${SESSION_COOKIE}=`,
+    'Path=/',
+    'Max-Age=0',
+    'Expires=Thu, 01 Jan 1970 00:00:00 GMT',
+    'HttpOnly',
+  ];
   if (secure) {
     parts.push('Secure', 'SameSite=None', 'Partitioned');
   } else {
@@ -876,6 +906,11 @@ export function getAuthenticatedSession(req: Request): { username: string; token
   const db = readDb();
   pruneExpiredSessions(db);
   const now = Date.now();
+  if ((db.revokedSessions ?? []).some((r) => r.tokenHash === tokenHash && r.expiresAt > now)) {
+    revokedSignedTokens.set(tokenHash, now + SESSION_TTL_MS);
+    return null;
+  }
+
   const match = db.sessions.find((s) => s.tokenHash === tokenHash && s.expiresAt > now);
   if (match) {
     if (match.expiresAt - now < SESSION_SLIDING_WINDOW_MS) {

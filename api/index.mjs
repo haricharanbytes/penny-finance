@@ -200,6 +200,89 @@ function validateWorkspaceImport(raw) {
   };
 }
 
+// server/remoteStore.ts
+var RemoteStoreError = class extends Error {
+  constructor(message, status = 503) {
+    super(message);
+    this.name = "RemoteStoreError";
+    this.status = status;
+  }
+};
+var REMOTE_LEDGER_KEY = "alder:ledger:v1";
+var REMOTE_TIMEOUT_MS = 8e3;
+function readRemoteKvConfig() {
+  const rawUrl = (process.env.UPSTASH_REDIS_REST_URL ?? process.env.KV_REST_API_URL ?? "").trim();
+  const rawToken = (process.env.UPSTASH_REDIS_REST_TOKEN ?? process.env.KV_REST_API_TOKEN ?? "").trim();
+  if (!rawUrl || !rawToken) return null;
+  try {
+    const parsed = new URL(rawUrl);
+    const isLocalTestHost = parsed.hostname === "127.0.0.1" || parsed.hostname === "localhost";
+    if (parsed.protocol !== "https:" && !(parsed.protocol === "http:" && isLocalTestHost)) {
+      return null;
+    }
+    return {
+      url: rawUrl.replace(/\/+$/, ""),
+      token: rawToken
+    };
+  } catch {
+    return null;
+  }
+}
+function isRemoteKvConfigured() {
+  return readRemoteKvConfig() !== null;
+}
+async function execRedisCommand(command) {
+  const cfg = readRemoteKvConfig();
+  if (!cfg) {
+    throw new RemoteStoreError("Remote persistent database is not configured.", 503);
+  }
+  let res;
+  try {
+    res = await fetch(cfg.url, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${cfg.token}`,
+        "Content-Type": "application/json"
+      },
+      body: JSON.stringify(command),
+      signal: AbortSignal.timeout(REMOTE_TIMEOUT_MS)
+    });
+  } catch {
+    throw new RemoteStoreError(
+      "Unable to reach the persistent database. Please check your connection and retry.",
+      503
+    );
+  }
+  if (!res.ok) {
+    throw new RemoteStoreError(
+      `Persistent database rejected the request (HTTP ${res.status}).`,
+      503
+    );
+  }
+  let data;
+  try {
+    data = await res.json();
+  } catch {
+    throw new RemoteStoreError("Persistent database returned an invalid response.", 503);
+  }
+  if (data.error) {
+    throw new RemoteStoreError("Persistent database operation failed.", 503);
+  }
+  return data.result;
+}
+async function fetchRemoteStateRaw() {
+  if (!isRemoteKvConfigured()) return null;
+  const result = await execRedisCommand(["GET", REMOTE_LEDGER_KEY]);
+  return typeof result === "string" && result.length > 0 ? result : null;
+}
+async function writeRemoteStateRaw(serialized) {
+  if (!isRemoteKvConfigured()) return;
+  const result = await execRedisCommand(["SET", REMOTE_LEDGER_KEY, serialized]);
+  if (result !== "OK") {
+    throw new RemoteStoreError("Persistent database did not confirm the save.", 503);
+  }
+}
+
 // server/store.ts
 var MAX_MUTATION_HISTORY = 250;
 var PRIMARY_OWNER_KEY = "charan";
@@ -261,6 +344,7 @@ function createInitialDb() {
     owner: null,
     users: [],
     sessions: [],
+    revokedSessions: [],
     workspace: createEmptyWorkspace("Personal Ledger", ""),
     revision: 0,
     updatedAt: (/* @__PURE__ */ new Date()).toISOString(),
@@ -320,6 +404,54 @@ function sanitizeUsers(raw) {
     return typeof u.id === "string" && typeof u.username === "string" && u.username.trim().length > 0 && typeof u.salt === "string" && typeof u.passwordHash === "string";
   });
 }
+function parseDatabaseStateFromRaw(raw) {
+  try {
+    const parsed = JSON.parse(raw);
+    const validWs = validateWorkspaceImport(parsed.workspace);
+    if (!validWs) return null;
+    const revision = typeof parsed.revision === "number" && Number.isInteger(parsed.revision) && parsed.revision >= 0 ? parsed.revision : 0;
+    const updatedAt = typeof parsed.updatedAt === "string" && parsed.updatedAt.length > 0 ? parsed.updatedAt : (/* @__PURE__ */ new Date()).toISOString();
+    const appliedMutationIds = Array.isArray(parsed.appliedMutationIds) ? parsed.appliedMutationIds.filter((id) => typeof id === "string").slice(-MAX_MUTATION_HISTORY) : [];
+    const revokedSessions = Array.isArray(parsed.revokedSessions) ? parsed.revokedSessions.filter(
+      (item) => Boolean(item) && typeof item === "object" && typeof item.tokenHash === "string" && typeof item.expiresAt === "number" && Number.isFinite(item.expiresAt)
+    ) : [];
+    return {
+      owner: parsed.owner ?? null,
+      users: sanitizeUsers(parsed.users),
+      sessions: Array.isArray(parsed.sessions) ? parsed.sessions : [],
+      revokedSessions,
+      workspace: validWs,
+      revision,
+      updatedAt,
+      appliedMutationIds,
+      userWorkspaces: sanitizeUserWorkspaces(parsed.userWorkspaces)
+    };
+  } catch {
+    return null;
+  }
+}
+function getStorageBackendInfo() {
+  if (isRemoteKvConfigured()) {
+    return { mode: "remote_kv", durableAcrossRedeploys: true };
+  }
+  if (process.env.VERCEL) {
+    return { mode: "ephemeral_tmp", durableAcrossRedeploys: false };
+  }
+  return { mode: "local_disk", durableAcrossRedeploys: true };
+}
+async function hydrateDbFromRemote() {
+  if (!isRemoteKvConfigured()) return;
+  const raw = await fetchRemoteStateRaw();
+  if (!raw) return;
+  const parsed = parseDatabaseStateFromRaw(raw);
+  if (!parsed) return;
+  writeDb(parsed);
+}
+async function flushDbToRemote() {
+  if (!isRemoteKvConfigured()) return;
+  const state = readDb();
+  await writeRemoteStateRaw(JSON.stringify(state));
+}
 function readDb() {
   const { dataDir, dbFile } = getStoragePaths();
   ensureConfinement(dataDir, dbFile);
@@ -330,22 +462,9 @@ function readDb() {
   try {
     if (diskSig !== null && fs.existsSync(dbFile)) {
       const raw = fs.readFileSync(dbFile, "utf8");
-      const parsed = JSON.parse(raw);
-      const validWs = validateWorkspaceImport(parsed.workspace);
-      if (validWs) {
-        const revision = typeof parsed.revision === "number" && Number.isInteger(parsed.revision) && parsed.revision >= 0 ? parsed.revision : 0;
-        const updatedAt = typeof parsed.updatedAt === "string" && parsed.updatedAt.length > 0 ? parsed.updatedAt : (/* @__PURE__ */ new Date()).toISOString();
-        const appliedMutationIds = Array.isArray(parsed.appliedMutationIds) ? parsed.appliedMutationIds.filter((id) => typeof id === "string").slice(-MAX_MUTATION_HISTORY) : [];
-        cachedDb = {
-          owner: parsed.owner ?? null,
-          users: sanitizeUsers(parsed.users),
-          sessions: Array.isArray(parsed.sessions) ? parsed.sessions : [],
-          workspace: validWs,
-          revision,
-          updatedAt,
-          appliedMutationIds,
-          userWorkspaces: sanitizeUserWorkspaces(parsed.userWorkspaces)
-        };
+      const parsed = parseDatabaseStateFromRaw(raw);
+      if (parsed) {
+        cachedDb = parsed;
         cachedFilePath = dbFile;
         cachedStatSig = diskSig;
         return cachedDb;
@@ -397,8 +516,11 @@ function writeDb(state) {
 function pruneExpiredSessions(state) {
   const now = Date.now();
   const active = state.sessions.filter((s) => s.expiresAt > now);
-  if (active.length !== state.sessions.length) {
+  const activeRevoked = (state.revokedSessions ?? []).filter((r) => r.expiresAt > now);
+  const changed = active.length !== state.sessions.length || activeRevoked.length !== (state.revokedSessions ?? []).length;
+  if (changed) {
     state.sessions = active;
+    state.revokedSessions = activeRevoked;
     writeDb(state);
   }
 }
@@ -489,12 +611,14 @@ function runWorkspaceTransaction(mutator, options = {}) {
     draft.appliedMutationIds = savedPrimarySlot.appliedMutationIds;
   }
   writeDb(draft);
-  notifyWorkspaceUpdated({
-    revision: nextRevision,
-    updatedAt: nextUpdatedAt,
-    clientId: options.clientId,
-    username: userKey
-  });
+  if (!options.deferNotify) {
+    notifyWorkspaceUpdated({
+      revision: nextRevision,
+      updatedAt: nextUpdatedAt,
+      clientId: options.clientId,
+      username: userKey
+    });
+  }
   return {
     result,
     revision: nextRevision,
@@ -503,11 +627,46 @@ function runWorkspaceTransaction(mutator, options = {}) {
     duplicate: false
   };
 }
+var durableWriteQueue = Promise.resolve();
+async function runDurableWorkspaceTransaction(mutator, options = {}) {
+  const run = async () => {
+    const remoteEnabled = isRemoteKvConfigured();
+    if (remoteEnabled) {
+      await hydrateDbFromRemote();
+    }
+    const snapshotBefore = structuredClone(readDb());
+    const outcome = runWorkspaceTransaction(mutator, {
+      ...options,
+      deferNotify: remoteEnabled
+    });
+    if (remoteEnabled && !outcome.duplicate) {
+      try {
+        await flushDbToRemote();
+      } catch (err) {
+        writeDb(snapshotBefore);
+        throw err;
+      }
+      notifyWorkspaceUpdated({
+        revision: outcome.revision,
+        updatedAt: outcome.updatedAt,
+        clientId: options.clientId,
+        username: normalizeUserKey(options.username)
+      });
+    }
+    return outcome;
+  };
+  const next = durableWriteQueue.then(run, run);
+  durableWriteQueue = next.then(
+    () => void 0,
+    () => void 0
+  );
+  return next;
+}
 
 // server/auth.ts
 var SESSION_COOKIE = "alder_sid";
-var SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1e3;
-var SESSION_SLIDING_WINDOW_MS = 6 * 24 * 60 * 60 * 1e3;
+var SESSION_TTL_MS = 12 * 60 * 60 * 1e3;
+var SESSION_SLIDING_WINDOW_MS = 11 * 60 * 60 * 1e3;
 var MAX_CONCURRENT_SESSIONS_PER_USER = 12;
 var RATE_WINDOW_MS = 15 * 60 * 1e3;
 var MAX_FAILED_ATTEMPTS = 15;
@@ -891,6 +1050,13 @@ function resetUserPassword(params) {
   user.passwordHash = newHash;
   user.updatedAt = nowIso;
   const userLower = user.username.toLowerCase();
+  if (!Array.isArray(db.revokedSessions)) db.revokedSessions = [];
+  for (const s of db.sessions) {
+    if (s.username.toLowerCase() === userLower) {
+      revokedSignedTokens.set(s.tokenHash, s.expiresAt);
+      db.revokedSessions.push({ tokenHash: s.tokenHash, expiresAt: s.expiresAt });
+    }
+  }
   db.sessions = db.sessions.filter((s) => s.username.toLowerCase() !== userLower);
   writeDb(db);
   return {
@@ -953,6 +1119,13 @@ function changeUserPassword(username, currentPassword, newPassword) {
     });
   }
   const userLower = active.username.toLowerCase();
+  if (!Array.isArray(db.revokedSessions)) db.revokedSessions = [];
+  for (const s of db.sessions) {
+    if (s.username.toLowerCase() === userLower) {
+      revokedSignedTokens.set(s.tokenHash, s.expiresAt);
+      db.revokedSessions.push({ tokenHash: s.tokenHash, expiresAt: s.expiresAt });
+    }
+  }
   db.sessions = db.sessions.filter((s) => s.username.toLowerCase() !== userLower);
   writeDb(db);
   return { ok: true };
@@ -1049,8 +1222,14 @@ function revokeSession(token) {
   if (!token) return;
   const db = readDb();
   const targetHash = sha256Hex(token);
+  const verified = verifySignedSessionToken(token);
+  const revokeUntil = Math.max(Date.now() + SESSION_TTL_MS, verified?.expiresAt ?? 0);
   pruneRevokedSignedTokens();
-  revokedSignedTokens.set(targetHash, Date.now() + SESSION_TTL_MS);
+  revokedSignedTokens.set(targetHash, revokeUntil);
+  if (!Array.isArray(db.revokedSessions)) db.revokedSessions = [];
+  if (!db.revokedSessions.some((r) => r.tokenHash === targetHash)) {
+    db.revokedSessions.push({ tokenHash: targetHash, expiresAt: revokeUntil });
+  }
   db.sessions = db.sessions.filter((s) => s.tokenHash !== targetHash);
   writeDb(db);
 }
@@ -1088,12 +1267,10 @@ function isHttpsRequest(req) {
   return req.secure;
 }
 function setSessionCookie(req, res, token) {
-  const maxAgeSec = Math.floor(SESSION_TTL_MS / 1e3);
   const secure = isHttpsRequest(req);
   const parts = [
     `${SESSION_COOKIE}=${encodeURIComponent(token)}`,
     "Path=/",
-    `Max-Age=${maxAgeSec}`,
     "HttpOnly"
   ];
   if (secure) {
@@ -1105,7 +1282,13 @@ function setSessionCookie(req, res, token) {
 }
 function clearSessionCookie(req, res) {
   const secure = isHttpsRequest(req);
-  const parts = [`${SESSION_COOKIE}=`, "Path=/", "Max-Age=0", "HttpOnly"];
+  const parts = [
+    `${SESSION_COOKIE}=`,
+    "Path=/",
+    "Max-Age=0",
+    "Expires=Thu, 01 Jan 1970 00:00:00 GMT",
+    "HttpOnly"
+  ];
   if (secure) {
     parts.push("Secure", "SameSite=None", "Partitioned");
   } else {
@@ -1124,6 +1307,10 @@ function getAuthenticatedSession(req) {
   const db = readDb();
   pruneExpiredSessions(db);
   const now = Date.now();
+  if ((db.revokedSessions ?? []).some((r) => r.tokenHash === tokenHash && r.expiresAt > now)) {
+    revokedSignedTokens.set(tokenHash, now + SESSION_TTL_MS);
+    return null;
+  }
   const match = db.sessions.find((s) => s.tokenHash === tokenHash && s.expiresAt > now);
   if (match) {
     if (match.expiresAt - now < SESSION_SLIDING_WINDOW_MS) {
@@ -2764,7 +2951,23 @@ function createApiApp(options = {}) {
   });
   app2.use(express.json({ limit: "2mb" }));
   app2.get("/api/health", (_req, res) => {
-    res.json({ ok: true });
+    res.json({ ok: true, storage: getStorageBackendInfo() });
+  });
+  app2.use("/api", async (req, res, next) => {
+    if (req.path === "/health") {
+      next();
+      return;
+    }
+    try {
+      await hydrateDbFromRemote();
+      next();
+    } catch (err) {
+      if (err instanceof RemoteStoreError) {
+        res.status(err.status).json({ error: err.message });
+        return;
+      }
+      res.status(503).json({ error: "Unable to reach persistent database." });
+    }
   });
   const extractClientId = (req) => {
     const raw = req.headers["x-alder-client-id"];
@@ -2777,6 +2980,13 @@ function createApiApp(options = {}) {
     const u = req.authUser;
     return typeof u === "string" && u.trim().length > 0 ? u.trim() : "charan";
   };
+  const handleDbError = (res, err, fallbackMsg) => {
+    if (err instanceof RemoteStoreError) {
+      res.status(err.status).json({ error: err.message });
+      return;
+    }
+    res.status(500).json({ error: fallbackMsg });
+  };
   app2.get("/api/auth/status", (req, res) => {
     const { configured, usesEnvCredentials } = hasConfiguredCredentials();
     const session = getAuthenticatedSession(req);
@@ -2788,10 +2998,11 @@ function createApiApp(options = {}) {
       username: meta?.username,
       displayName: meta?.displayName,
       hasRecoverySetup: meta?.hasRecoverySetup,
-      recoveryQuestion: meta?.recoveryQuestion
+      recoveryQuestion: meta?.recoveryQuestion,
+      storageMode: getStorageBackendInfo().mode
     });
   });
-  app2.post("/api/auth/register", requireCsrfHeader, (req, res) => {
+  app2.post("/api/auth/register", requireCsrfHeader, async (req, res) => {
     const ip = req.ip || "local";
     const rate = checkLoginRateLimit(ip);
     if (!rate.allowed) {
@@ -2800,55 +3011,67 @@ function createApiApp(options = {}) {
       });
       return;
     }
-    const result = registerUserAccount({
-      username: req.body?.username,
-      password: req.body?.password,
-      displayName: req.body?.displayName,
-      recoveryQuestion: req.body?.recoveryQuestion,
-      recoveryAnswer: req.body?.recoveryAnswer
-    });
-    if (!result.ok || !result.username) {
-      recordLoginFailure(ip);
-      res.status(result.status ?? 400).json({ error: result.error ?? "Unable to create account." });
-      return;
+    try {
+      const result = registerUserAccount({
+        username: req.body?.username,
+        password: req.body?.password,
+        displayName: req.body?.displayName,
+        recoveryQuestion: req.body?.recoveryQuestion,
+        recoveryAnswer: req.body?.recoveryAnswer
+      });
+      if (!result.ok || !result.username) {
+        recordLoginFailure(ip);
+        res.status(result.status ?? 400).json({ error: result.error ?? "Unable to create account." });
+        return;
+      }
+      resetLoginRateLimit(ip);
+      const token = createSession(result.username);
+      await flushDbToRemote();
+      setSessionCookie(req, res, token);
+      const meta = getAccountMetadata(result.username);
+      res.status(201).json({
+        authenticated: true,
+        username: result.username,
+        displayName: result.displayName,
+        token,
+        recoveryCode: result.recoveryCode,
+        hasRecoverySetup: meta.hasRecoverySetup,
+        recoveryQuestion: meta.recoveryQuestion,
+        storageMode: getStorageBackendInfo().mode
+      });
+    } catch (err) {
+      handleDbError(res, err, "Unable to save new account to the database.");
     }
-    resetLoginRateLimit(ip);
-    const token = createSession(result.username);
-    setSessionCookie(req, res, token);
-    const meta = getAccountMetadata(result.username);
-    res.status(201).json({
-      authenticated: true,
-      username: result.username,
-      displayName: result.displayName,
-      token,
-      recoveryCode: result.recoveryCode,
-      hasRecoverySetup: meta.hasRecoverySetup,
-      recoveryQuestion: meta.recoveryQuestion
-    });
   });
-  app2.post("/api/auth/setup", requireCsrfHeader, (req, res) => {
-    const result = registerUserAccount({
-      username: req.body?.username,
-      password: req.body?.password,
-      displayName: req.body?.displayName,
-      recoveryQuestion: req.body?.recoveryQuestion,
-      recoveryAnswer: req.body?.recoveryAnswer
-    });
-    if (!result.ok || !result.username) {
-      res.status(result.status ?? 400).json({ error: result.error ?? "Unable to create account." });
-      return;
+  app2.post("/api/auth/setup", requireCsrfHeader, async (req, res) => {
+    try {
+      const result = registerUserAccount({
+        username: req.body?.username,
+        password: req.body?.password,
+        displayName: req.body?.displayName,
+        recoveryQuestion: req.body?.recoveryQuestion,
+        recoveryAnswer: req.body?.recoveryAnswer
+      });
+      if (!result.ok || !result.username) {
+        res.status(result.status ?? 400).json({ error: result.error ?? "Unable to create account." });
+        return;
+      }
+      const token = createSession(result.username);
+      await flushDbToRemote();
+      setSessionCookie(req, res, token);
+      res.status(201).json({
+        authenticated: true,
+        username: result.username,
+        displayName: result.displayName,
+        token,
+        recoveryCode: result.recoveryCode,
+        storageMode: getStorageBackendInfo().mode
+      });
+    } catch (err) {
+      handleDbError(res, err, "Unable to complete account setup.");
     }
-    const token = createSession(result.username);
-    setSessionCookie(req, res, token);
-    res.status(201).json({
-      authenticated: true,
-      username: result.username,
-      displayName: result.displayName,
-      token,
-      recoveryCode: result.recoveryCode
-    });
   });
-  app2.post("/api/auth/login", requireCsrfHeader, (req, res) => {
+  app2.post("/api/auth/login", requireCsrfHeader, async (req, res) => {
     const ip = req.ip || "local";
     const rate = checkLoginRateLimit(ip);
     if (!rate.allowed) {
@@ -2857,33 +3080,39 @@ function createApiApp(options = {}) {
       });
       return;
     }
-    const username = typeof req.body?.username === "string" ? req.body.username : "";
-    const password = typeof req.body?.password === "string" ? req.body.password : "";
-    const result = verifyOwnerLogin(username, password);
-    if (!result.ok || !result.username) {
-      recordLoginFailure(ip);
-      res.status(401).json({ error: "Invalid username or password." });
-      return;
+    try {
+      const username = typeof req.body?.username === "string" ? req.body.username : "";
+      const password = typeof req.body?.password === "string" ? req.body.password : "";
+      const result = verifyOwnerLogin(username, password);
+      if (!result.ok || !result.username) {
+        recordLoginFailure(ip);
+        res.status(401).json({ error: "Invalid username or password." });
+        return;
+      }
+      resetLoginRateLimit(ip);
+      const token = createSession(result.username);
+      await flushDbToRemote();
+      setSessionCookie(req, res, token);
+      const meta = getAccountMetadata(result.username);
+      res.json({
+        authenticated: true,
+        username: result.username,
+        displayName: meta.displayName,
+        token,
+        hasRecoverySetup: meta.hasRecoverySetup,
+        recoveryQuestion: meta.recoveryQuestion,
+        storageMode: getStorageBackendInfo().mode
+      });
+    } catch (err) {
+      handleDbError(res, err, "Unable to establish authenticated session.");
     }
-    resetLoginRateLimit(ip);
-    const token = createSession(result.username);
-    setSessionCookie(req, res, token);
-    const meta = getAccountMetadata(result.username);
-    res.json({
-      authenticated: true,
-      username: result.username,
-      displayName: meta.displayName,
-      token,
-      hasRecoverySetup: meta.hasRecoverySetup,
-      recoveryQuestion: meta.recoveryQuestion
-    });
   });
   app2.post("/api/auth/recovery-options", requireCsrfHeader, (req, res) => {
     const username = typeof req.body?.username === "string" ? req.body.username : "";
     const optionsPayload = getRecoveryOptionsForUsername(username);
     res.json(optionsPayload);
   });
-  app2.post("/api/auth/reset-password", requireCsrfHeader, (req, res) => {
+  app2.post("/api/auth/reset-password", requireCsrfHeader, async (req, res) => {
     const ip = req.ip || "local";
     const rate = checkLoginRateLimit(ip);
     if (!rate.allowed) {
@@ -2892,68 +3121,91 @@ function createApiApp(options = {}) {
       });
       return;
     }
-    const result = resetUserPassword({
-      username: req.body?.username,
-      method: req.body?.method,
-      recoveryAnswer: req.body?.recoveryAnswer,
-      recoveryCode: req.body?.recoveryCode,
-      newPassword: req.body?.newPassword
-    });
-    if (!result.ok || !result.username) {
-      recordLoginFailure(ip);
-      res.status(result.status ?? 400).json({ error: result.error ?? "Unable to reset password." });
-      return;
+    try {
+      const result = resetUserPassword({
+        username: req.body?.username,
+        method: req.body?.method,
+        recoveryAnswer: req.body?.recoveryAnswer,
+        recoveryCode: req.body?.recoveryCode,
+        newPassword: req.body?.newPassword
+      });
+      if (!result.ok || !result.username) {
+        recordLoginFailure(ip);
+        res.status(result.status ?? 400).json({ error: result.error ?? "Unable to reset password." });
+        return;
+      }
+      resetLoginRateLimit(ip);
+      const token = createSession(result.username);
+      await flushDbToRemote();
+      setSessionCookie(req, res, token);
+      const meta = getAccountMetadata(result.username);
+      res.json({
+        authenticated: true,
+        username: result.username,
+        displayName: meta.displayName,
+        token,
+        hasRecoverySetup: meta.hasRecoverySetup,
+        recoveryQuestion: meta.recoveryQuestion,
+        storageMode: getStorageBackendInfo().mode
+      });
+    } catch (err) {
+      handleDbError(res, err, "Unable to save password reset.");
     }
-    resetLoginRateLimit(ip);
-    const token = createSession(result.username);
-    setSessionCookie(req, res, token);
-    const meta = getAccountMetadata(result.username);
-    res.json({
-      authenticated: true,
-      username: result.username,
-      displayName: meta.displayName,
-      token,
-      hasRecoverySetup: meta.hasRecoverySetup,
-      recoveryQuestion: meta.recoveryQuestion
-    });
   });
-  app2.post("/api/auth/logout", requireCsrfHeader, (req, res) => {
-    const token = extractSessionToken(req);
-    revokeSession(token);
-    clearSessionCookie(req, res);
-    res.json({ ok: true });
-  });
-  app2.post("/api/auth/password", requireCsrfHeader, requireAuth, (req, res) => {
-    const username = extractAuthUser(req);
-    const currentPassword = typeof req.body?.currentPassword === "string" ? req.body.currentPassword : "";
-    const newPassword = typeof req.body?.newPassword === "string" ? req.body.newPassword : "";
-    const result = changeUserPassword(username, currentPassword, newPassword);
-    if (!result.ok) {
-      res.status(result.status ?? 400).json({ error: result.error ?? "Failed to update password." });
-      return;
+  app2.post("/api/auth/logout", requireCsrfHeader, async (req, res) => {
+    try {
+      const token = extractSessionToken(req);
+      revokeSession(token);
+      await flushDbToRemote().catch(() => void 0);
+      clearSessionCookie(req, res);
+      res.json({ ok: true });
+    } catch {
+      clearSessionCookie(req, res);
+      res.json({ ok: true });
     }
-    const freshToken = createSession(username);
-    setSessionCookie(req, res, freshToken);
-    res.json({ ok: true, token: freshToken });
   });
-  app2.post("/api/auth/recovery-settings", requireCsrfHeader, requireAuth, (req, res) => {
-    const username = extractAuthUser(req);
-    const result = updateUserRecoverySettings(username, {
-      currentPassword: req.body?.currentPassword,
-      recoveryQuestion: req.body?.recoveryQuestion,
-      recoveryAnswer: req.body?.recoveryAnswer,
-      regenerateRecoveryCode: req.body?.regenerateRecoveryCode
-    });
-    if (!result.ok) {
-      res.status(result.status ?? 400).json({ error: result.error ?? "Failed to update recovery settings." });
-      return;
+  app2.post("/api/auth/password", requireCsrfHeader, requireAuth, async (req, res) => {
+    try {
+      const username = extractAuthUser(req);
+      const currentPassword = typeof req.body?.currentPassword === "string" ? req.body.currentPassword : "";
+      const newPassword = typeof req.body?.newPassword === "string" ? req.body.newPassword : "";
+      const result = changeUserPassword(username, currentPassword, newPassword);
+      if (!result.ok) {
+        res.status(result.status ?? 400).json({ error: result.error ?? "Failed to update password." });
+        return;
+      }
+      const freshToken = createSession(username);
+      await flushDbToRemote();
+      setSessionCookie(req, res, freshToken);
+      res.json({ ok: true, token: freshToken, confirmed: true });
+    } catch (err) {
+      handleDbError(res, err, "Failed to confirm password update in database.");
     }
-    res.json({
-      ok: true,
-      recoveryCode: result.recoveryCode,
-      recoveryQuestion: result.recoveryQuestion,
-      hasRecoverySetup: true
-    });
+  });
+  app2.post("/api/auth/recovery-settings", requireCsrfHeader, requireAuth, async (req, res) => {
+    try {
+      const username = extractAuthUser(req);
+      const result = updateUserRecoverySettings(username, {
+        currentPassword: req.body?.currentPassword,
+        recoveryQuestion: req.body?.recoveryQuestion,
+        recoveryAnswer: req.body?.recoveryAnswer,
+        regenerateRecoveryCode: req.body?.regenerateRecoveryCode
+      });
+      if (!result.ok) {
+        res.status(result.status ?? 400).json({ error: result.error ?? "Failed to update recovery settings." });
+        return;
+      }
+      await flushDbToRemote();
+      res.json({
+        ok: true,
+        confirmed: true,
+        recoveryCode: result.recoveryCode,
+        recoveryQuestion: result.recoveryQuestion,
+        hasRecoverySetup: true
+      });
+    } catch (err) {
+      handleDbError(res, err, "Failed to confirm recovery settings in database.");
+    }
   });
   const MAX_SYNC_STREAMS = 24;
   const activeSyncStreams = /* @__PURE__ */ new Set();
@@ -3029,10 +3281,11 @@ data: ${JSON.stringify({
     res.json({
       workspace: slot.workspace,
       revision: slot.revision,
-      updatedAt: slot.updatedAt
+      updatedAt: slot.updatedAt,
+      storageMode: getStorageBackendInfo().mode
     });
   });
-  app2.post("/api/workspace/mutate", requireCsrfHeader, requireAuth, (req, res) => {
+  app2.post("/api/workspace/mutate", requireCsrfHeader, requireAuth, async (req, res) => {
     const authUser = extractAuthUser(req);
     const op = req.body?.op;
     const payload = req.body?.payload && typeof req.body.payload === "object" ? req.body.payload : {};
@@ -3043,7 +3296,7 @@ data: ${JSON.stringify({
       return;
     }
     try {
-      const outcome = runWorkspaceTransaction(
+      const outcome = await runDurableWorkspaceTransaction(
         (draft) => applyWorkspaceMutation(draft, op, payload),
         { clientId, mutationId, username: authUser }
       );
@@ -3051,17 +3304,19 @@ data: ${JSON.stringify({
         workspace: outcome.workspace,
         revision: outcome.revision,
         updatedAt: outcome.updatedAt,
-        duplicate: outcome.duplicate
+        duplicate: outcome.duplicate,
+        confirmed: true,
+        storageMode: getStorageBackendInfo().mode
       });
     } catch (err) {
       if (err instanceof WorkspaceMutationError) {
         res.status(err.status).json({ error: err.message });
         return;
       }
-      res.status(500).json({ error: "Unable to save changes to the ledger." });
+      handleDbError(res, err, "Unable to save changes to the ledger.");
     }
   });
-  app2.put("/api/workspace", requireCsrfHeader, requireAuth, (req, res) => {
+  app2.put("/api/workspace", requireCsrfHeader, requireAuth, async (req, res) => {
     const authUser = extractAuthUser(req);
     const validated = validateWorkspaceImport(req.body?.workspace);
     if (!validated) {
@@ -3071,63 +3326,75 @@ data: ${JSON.stringify({
     const baseRevision = typeof req.body?.baseRevision === "number" && Number.isInteger(req.body.baseRevision) ? req.body.baseRevision : void 0;
     const force = req.body?.force === true;
     const clientId = extractClientId(req);
-    const current = readDb();
-    const currentSlot = getUserWorkspaceSlot(current, authUser);
-    if (!force && baseRevision !== void 0 && baseRevision !== currentSlot.revision) {
-      res.status(409).json({
-        error: "Workspace was updated on another device. Synced latest data.",
-        workspace: currentSlot.workspace,
-        revision: currentSlot.revision,
-        updatedAt: currentSlot.updatedAt
+    try {
+      const current = readDb();
+      const currentSlot = getUserWorkspaceSlot(current, authUser);
+      if (!force && baseRevision !== void 0 && baseRevision !== currentSlot.revision) {
+        res.status(409).json({
+          error: "Workspace was updated on another device. Synced latest data.",
+          workspace: currentSlot.workspace,
+          revision: currentSlot.revision,
+          updatedAt: currentSlot.updatedAt
+        });
+        return;
+      }
+      const outcome = await runDurableWorkspaceTransaction(
+        (draft) => {
+          draft.workspace = {
+            ...validated,
+            settings: {
+              ...validated.settings,
+              currency: "INR"
+            }
+          };
+        },
+        { clientId, username: authUser }
+      );
+      res.json({
+        workspace: outcome.workspace,
+        revision: outcome.revision,
+        updatedAt: outcome.updatedAt,
+        confirmed: true,
+        storageMode: getStorageBackendInfo().mode
       });
-      return;
+    } catch (err) {
+      handleDbError(res, err, "Unable to save workspace to the database.");
     }
-    const outcome = runWorkspaceTransaction(
-      (draft) => {
-        draft.workspace = {
-          ...validated,
-          settings: {
-            ...validated.settings,
-            currency: "INR"
-          }
-        };
-      },
-      { clientId, username: authUser }
-    );
-    res.json({
-      workspace: outcome.workspace,
-      revision: outcome.revision,
-      updatedAt: outcome.updatedAt
-    });
   });
-  app2.post("/api/workspace/clear", requireCsrfHeader, requireAuth, (req, res) => {
+  app2.post("/api/workspace/clear", requireCsrfHeader, requireAuth, async (req, res) => {
     const authUser = extractAuthUser(req);
     const clientId = extractClientId(req);
     const meta = getAccountMetadata(authUser);
-    const outcome = runWorkspaceTransaction(
-      (draft) => {
-        const currentName = draft.workspace.profile.name || meta.displayName || "Personal Ledger";
-        const currentEmail = draft.workspace.profile.email || "";
-        draft.workspace = createEmptyWorkspace(currentName, currentEmail);
-      },
-      { clientId, username: authUser }
-    );
-    res.json({
-      workspace: outcome.workspace,
-      revision: outcome.revision,
-      updatedAt: outcome.updatedAt
-    });
+    try {
+      const outcome = await runDurableWorkspaceTransaction(
+        (draft) => {
+          const currentName = draft.workspace.profile.name || meta.displayName || "Personal Ledger";
+          const currentEmail = draft.workspace.profile.email || "";
+          draft.workspace = createEmptyWorkspace(currentName, currentEmail);
+        },
+        { clientId, username: authUser }
+      );
+      res.json({
+        workspace: outcome.workspace,
+        revision: outcome.revision,
+        updatedAt: outcome.updatedAt,
+        confirmed: true,
+        storageMode: getStorageBackendInfo().mode
+      });
+    } catch (err) {
+      handleDbError(res, err, "Unable to clear workspace in the database.");
+    }
   });
   const handleLoanError = (res, err) => {
     if (err instanceof LoanTransactionError) {
       res.status(err.status).json({ error: err.message });
       return;
     }
-    res.status(500).json({ error: "Unable to complete loan transaction." });
+    handleDbError(res, err, "Unable to complete loan transaction.");
   };
-  app2.post("/api/loans", requireCsrfHeader, requireAuth, (req, res) => {
+  app2.post("/api/loans", requireCsrfHeader, requireAuth, async (req, res) => {
     try {
-      const outcome = runWorkspaceTransaction(
+      const outcome = await runDurableWorkspaceTransaction(
         (draft) => createLoanTx(draft, req.body ?? {}),
         { clientId: extractClientId(req), username: extractAuthUser(req) }
       );
@@ -3135,15 +3402,16 @@ data: ${JSON.stringify({
         loan: outcome.result,
         workspace: outcome.workspace,
         revision: outcome.revision,
-        updatedAt: outcome.updatedAt
+        updatedAt: outcome.updatedAt,
+        confirmed: true
       });
     } catch (err) {
       handleLoanError(res, err);
     }
   });
-  app2.post("/api/loans/funds-correction", requireCsrfHeader, requireAuth, (req, res) => {
+  app2.post("/api/loans/funds-correction", requireCsrfHeader, requireAuth, async (req, res) => {
     try {
-      const outcome = runWorkspaceTransaction(
+      const outcome = await runDurableWorkspaceTransaction(
         (draft) => manualFundsCorrectionTx(draft, req.body ?? {}),
         { clientId: extractClientId(req), username: extractAuthUser(req) }
       );
@@ -3151,15 +3419,16 @@ data: ${JSON.stringify({
         transaction: outcome.result,
         workspace: outcome.workspace,
         revision: outcome.revision,
-        updatedAt: outcome.updatedAt
+        updatedAt: outcome.updatedAt,
+        confirmed: true
       });
     } catch (err) {
       handleLoanError(res, err);
     }
   });
-  app2.put("/api/loans/:id", requireCsrfHeader, requireAuth, (req, res) => {
+  app2.put("/api/loans/:id", requireCsrfHeader, requireAuth, async (req, res) => {
     try {
-      const outcome = runWorkspaceTransaction(
+      const outcome = await runDurableWorkspaceTransaction(
         (draft) => updateLoanTx(draft, req.params.id, req.body ?? {}),
         { clientId: extractClientId(req), username: extractAuthUser(req) }
       );
@@ -3167,31 +3436,33 @@ data: ${JSON.stringify({
         loan: outcome.result,
         workspace: outcome.workspace,
         revision: outcome.revision,
-        updatedAt: outcome.updatedAt
+        updatedAt: outcome.updatedAt,
+        confirmed: true
       });
     } catch (err) {
       handleLoanError(res, err);
     }
   });
-  app2.delete("/api/loans/:id", requireCsrfHeader, requireAuth, (req, res) => {
+  app2.delete("/api/loans/:id", requireCsrfHeader, requireAuth, async (req, res) => {
     try {
       const removeLinked = req.query.keepTransactions !== "true";
-      const outcome = runWorkspaceTransaction(
+      const outcome = await runDurableWorkspaceTransaction(
         (draft) => deleteLoanTx(draft, req.params.id, removeLinked),
         { clientId: extractClientId(req), username: extractAuthUser(req) }
       );
       res.json({
         workspace: outcome.workspace,
         revision: outcome.revision,
-        updatedAt: outcome.updatedAt
+        updatedAt: outcome.updatedAt,
+        confirmed: true
       });
     } catch (err) {
       handleLoanError(res, err);
     }
   });
-  app2.post("/api/loans/:id/payments", requireCsrfHeader, requireAuth, (req, res) => {
+  app2.post("/api/loans/:id/payments", requireCsrfHeader, requireAuth, async (req, res) => {
     try {
-      const outcome = runWorkspaceTransaction(
+      const outcome = await runDurableWorkspaceTransaction(
         (draft) => recordLoanPaymentTx(draft, req.params.id, req.body ?? {}),
         { clientId: extractClientId(req), username: extractAuthUser(req) }
       );
@@ -3200,31 +3471,38 @@ data: ${JSON.stringify({
         payment: outcome.result.payment,
         workspace: outcome.workspace,
         revision: outcome.revision,
-        updatedAt: outcome.updatedAt
+        updatedAt: outcome.updatedAt,
+        confirmed: true
       });
     } catch (err) {
       handleLoanError(res, err);
     }
   });
-  app2.delete("/api/loans/:id/payments/:paymentId", requireCsrfHeader, requireAuth, (req, res) => {
-    try {
-      const outcome = runWorkspaceTransaction(
-        (draft) => deleteLoanPaymentTx(draft, req.params.id, req.params.paymentId),
-        { clientId: extractClientId(req), username: extractAuthUser(req) }
-      );
-      res.json({
-        loan: outcome.result,
-        workspace: outcome.workspace,
-        revision: outcome.revision,
-        updatedAt: outcome.updatedAt
-      });
-    } catch (err) {
-      handleLoanError(res, err);
+  app2.delete(
+    "/api/loans/:id/payments/:paymentId",
+    requireCsrfHeader,
+    requireAuth,
+    async (req, res) => {
+      try {
+        const outcome = await runDurableWorkspaceTransaction(
+          (draft) => deleteLoanPaymentTx(draft, req.params.id, req.params.paymentId),
+          { clientId: extractClientId(req), username: extractAuthUser(req) }
+        );
+        res.json({
+          loan: outcome.result,
+          workspace: outcome.workspace,
+          revision: outcome.revision,
+          updatedAt: outcome.updatedAt,
+          confirmed: true
+        });
+      } catch (err) {
+        handleLoanError(res, err);
+      }
     }
-  });
-  app2.post("/api/loans/:id/adjust", requireCsrfHeader, requireAuth, (req, res) => {
+  );
+  app2.post("/api/loans/:id/adjust", requireCsrfHeader, requireAuth, async (req, res) => {
     try {
-      const outcome = runWorkspaceTransaction(
+      const outcome = await runDurableWorkspaceTransaction(
         (draft) => adjustLoanBalanceTx(draft, req.params.id, req.body ?? {}),
         { clientId: extractClientId(req), username: extractAuthUser(req) }
       );
@@ -3232,7 +3510,8 @@ data: ${JSON.stringify({
         loan: outcome.result,
         workspace: outcome.workspace,
         revision: outcome.revision,
-        updatedAt: outcome.updatedAt
+        updatedAt: outcome.updatedAt,
+        confirmed: true
       });
     } catch (err) {
       handleLoanError(res, err);
@@ -3243,11 +3522,11 @@ data: ${JSON.stringify({
       res.status(err.status).json({ error: err.message });
       return;
     }
-    res.status(500).json({ error: "Unable to complete salary or recurring expense update." });
+    handleDbError(res, err, "Unable to complete salary or recurring expense update.");
   };
-  app2.put("/api/salary/config", requireCsrfHeader, requireAuth, (req, res) => {
+  app2.put("/api/salary/config", requireCsrfHeader, requireAuth, async (req, res) => {
     try {
-      const outcome = runWorkspaceTransaction(
+      const outcome = await runDurableWorkspaceTransaction(
         (draft) => saveSalaryConfigTx(draft, req.body ?? {}),
         { clientId: extractClientId(req), username: extractAuthUser(req) }
       );
@@ -3255,15 +3534,16 @@ data: ${JSON.stringify({
         salaryConfig: outcome.result,
         workspace: outcome.workspace,
         revision: outcome.revision,
-        updatedAt: outcome.updatedAt
+        updatedAt: outcome.updatedAt,
+        confirmed: true
       });
     } catch (err) {
       handleSalaryError(res, err);
     }
   });
-  app2.post("/api/salary/records", requireCsrfHeader, requireAuth, (req, res) => {
+  app2.post("/api/salary/records", requireCsrfHeader, requireAuth, async (req, res) => {
     try {
-      const outcome = runWorkspaceTransaction(
+      const outcome = await runDurableWorkspaceTransaction(
         (draft) => upsertSalaryRecordTx(draft, req.body ?? {}),
         { clientId: extractClientId(req), username: extractAuthUser(req) }
       );
@@ -3271,46 +3551,54 @@ data: ${JSON.stringify({
         record: outcome.result,
         workspace: outcome.workspace,
         revision: outcome.revision,
-        updatedAt: outcome.updatedAt
+        updatedAt: outcome.updatedAt,
+        confirmed: true
       });
     } catch (err) {
       handleSalaryError(res, err);
     }
   });
-  app2.post("/api/salary/records/:id/mark-received", requireCsrfHeader, requireAuth, (req, res) => {
-    try {
-      const outcome = runWorkspaceTransaction(
-        (draft) => markSalaryReceivedTx(draft, req.params.id, req.body ?? {}),
-        { clientId: extractClientId(req), username: extractAuthUser(req) }
-      );
-      res.json({
-        record: outcome.result,
-        workspace: outcome.workspace,
-        revision: outcome.revision,
-        updatedAt: outcome.updatedAt
-      });
-    } catch (err) {
-      handleSalaryError(res, err);
+  app2.post(
+    "/api/salary/records/:id/mark-received",
+    requireCsrfHeader,
+    requireAuth,
+    async (req, res) => {
+      try {
+        const outcome = await runDurableWorkspaceTransaction(
+          (draft) => markSalaryReceivedTx(draft, req.params.id, req.body ?? {}),
+          { clientId: extractClientId(req), username: extractAuthUser(req) }
+        );
+        res.json({
+          record: outcome.result,
+          workspace: outcome.workspace,
+          revision: outcome.revision,
+          updatedAt: outcome.updatedAt,
+          confirmed: true
+        });
+      } catch (err) {
+        handleSalaryError(res, err);
+      }
     }
-  });
-  app2.delete("/api/salary/records/:id", requireCsrfHeader, requireAuth, (req, res) => {
+  );
+  app2.delete("/api/salary/records/:id", requireCsrfHeader, requireAuth, async (req, res) => {
     try {
-      const outcome = runWorkspaceTransaction(
+      const outcome = await runDurableWorkspaceTransaction(
         (draft) => deleteSalaryRecordTx(draft, req.params.id),
         { clientId: extractClientId(req), username: extractAuthUser(req) }
       );
       res.json({
         workspace: outcome.workspace,
         revision: outcome.revision,
-        updatedAt: outcome.updatedAt
+        updatedAt: outcome.updatedAt,
+        confirmed: true
       });
     } catch (err) {
       handleSalaryError(res, err);
     }
   });
-  app2.post("/api/recurring/:id/record-month", requireCsrfHeader, requireAuth, (req, res) => {
+  app2.post("/api/recurring/:id/record-month", requireCsrfHeader, requireAuth, async (req, res) => {
     try {
-      const outcome = runWorkspaceTransaction(
+      const outcome = await runDurableWorkspaceTransaction(
         (draft) => recordRecurringForMonthTx(draft, req.params.id, req.body ?? {}),
         { clientId: extractClientId(req), username: extractAuthUser(req) }
       );
@@ -3318,7 +3606,8 @@ data: ${JSON.stringify({
         transaction: outcome.result,
         workspace: outcome.workspace,
         revision: outcome.revision,
-        updatedAt: outcome.updatedAt
+        updatedAt: outcome.updatedAt,
+        confirmed: true
       });
     } catch (err) {
       handleSalaryError(res, err);

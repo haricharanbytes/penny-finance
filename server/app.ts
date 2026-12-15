@@ -22,9 +22,13 @@ import {
   verifyOwnerLogin,
 } from './auth.ts';
 import {
+  flushDbToRemote,
+  getStorageBackendInfo,
   getUserWorkspaceSlot,
+  hydrateDbFromRemote,
   readDb,
-  runWorkspaceTransaction,
+  RemoteStoreError,
+  runDurableWorkspaceTransaction,
   subscribeWorkspaceUpdates,
 } from './store.ts';
 import {
@@ -112,7 +116,25 @@ export function createApiApp(options: CreateApiAppOptions = {}): express.Express
   app.use(express.json({ limit: '2mb' }));
 
   app.get('/api/health', (_req, res) => {
-    res.json({ ok: true });
+    res.json({ ok: true, storage: getStorageBackendInfo() });
+  });
+
+  // Pull freshest remote persistent DB state before serving any stateful /api/* request
+  app.use('/api', async (req, res, next) => {
+    if (req.path === '/health') {
+      next();
+      return;
+    }
+    try {
+      await hydrateDbFromRemote();
+      next();
+    } catch (err) {
+      if (err instanceof RemoteStoreError) {
+        res.status(err.status).json({ error: err.message });
+        return;
+      }
+      res.status(503).json({ error: 'Unable to reach persistent database.' });
+    }
   });
 
   const extractClientId = (req: express.Request): string | undefined => {
@@ -126,6 +148,14 @@ export function createApiApp(options: CreateApiAppOptions = {}): express.Express
   const extractAuthUser = (req: express.Request): string => {
     const u = (req as express.Request & { authUser?: string }).authUser;
     return typeof u === 'string' && u.trim().length > 0 ? u.trim() : 'charan';
+  };
+
+  const handleDbError = (res: express.Response, err: unknown, fallbackMsg: string) => {
+    if (err instanceof RemoteStoreError) {
+      res.status(err.status).json({ error: err.message });
+      return;
+    }
+    res.status(500).json({ error: fallbackMsg });
   };
 
   // ── Authentication & Account Management Routes ──────────────────────────
@@ -142,11 +172,12 @@ export function createApiApp(options: CreateApiAppOptions = {}): express.Express
       displayName: meta?.displayName,
       hasRecoverySetup: meta?.hasRecoverySetup,
       recoveryQuestion: meta?.recoveryQuestion,
+      storageMode: getStorageBackendInfo().mode,
     });
   });
 
   // Create a new user account with salted scrypt password + recovery question & one-time recovery code
-  app.post('/api/auth/register', requireCsrfHeader, (req, res) => {
+  app.post('/api/auth/register', requireCsrfHeader, async (req, res) => {
     const ip = req.ip || 'local';
     const rate = checkLoginRateLimit(ip);
     if (!rate.allowed) {
@@ -156,60 +187,72 @@ export function createApiApp(options: CreateApiAppOptions = {}): express.Express
       return;
     }
 
-    const result = registerUserAccount({
-      username: req.body?.username,
-      password: req.body?.password,
-      displayName: req.body?.displayName,
-      recoveryQuestion: req.body?.recoveryQuestion,
-      recoveryAnswer: req.body?.recoveryAnswer,
-    });
+    try {
+      const result = registerUserAccount({
+        username: req.body?.username,
+        password: req.body?.password,
+        displayName: req.body?.displayName,
+        recoveryQuestion: req.body?.recoveryQuestion,
+        recoveryAnswer: req.body?.recoveryAnswer,
+      });
 
-    if (!result.ok || !result.username) {
-      recordLoginFailure(ip);
-      res.status(result.status ?? 400).json({ error: result.error ?? 'Unable to create account.' });
-      return;
+      if (!result.ok || !result.username) {
+        recordLoginFailure(ip);
+        res.status(result.status ?? 400).json({ error: result.error ?? 'Unable to create account.' });
+        return;
+      }
+
+      resetLoginRateLimit(ip);
+      const token = createSession(result.username);
+      await flushDbToRemote();
+      setSessionCookie(req, res, token);
+      const meta = getAccountMetadata(result.username);
+      res.status(201).json({
+        authenticated: true,
+        username: result.username,
+        displayName: result.displayName,
+        token,
+        recoveryCode: result.recoveryCode,
+        hasRecoverySetup: meta.hasRecoverySetup,
+        recoveryQuestion: meta.recoveryQuestion,
+        storageMode: getStorageBackendInfo().mode,
+      });
+    } catch (err) {
+      handleDbError(res, err, 'Unable to save new account to the database.');
     }
-
-    resetLoginRateLimit(ip);
-    const token = createSession(result.username);
-    setSessionCookie(req, res, token);
-    const meta = getAccountMetadata(result.username);
-    res.status(201).json({
-      authenticated: true,
-      username: result.username,
-      displayName: result.displayName,
-      token,
-      recoveryCode: result.recoveryCode,
-      hasRecoverySetup: meta.hasRecoverySetup,
-      recoveryQuestion: meta.recoveryQuestion,
-    });
   });
 
   // Legacy setup alias routes cleanly to account registration
-  app.post('/api/auth/setup', requireCsrfHeader, (req, res) => {
-    const result = registerUserAccount({
-      username: req.body?.username,
-      password: req.body?.password,
-      displayName: req.body?.displayName,
-      recoveryQuestion: req.body?.recoveryQuestion,
-      recoveryAnswer: req.body?.recoveryAnswer,
-    });
-    if (!result.ok || !result.username) {
-      res.status(result.status ?? 400).json({ error: result.error ?? 'Unable to create account.' });
-      return;
+  app.post('/api/auth/setup', requireCsrfHeader, async (req, res) => {
+    try {
+      const result = registerUserAccount({
+        username: req.body?.username,
+        password: req.body?.password,
+        displayName: req.body?.displayName,
+        recoveryQuestion: req.body?.recoveryQuestion,
+        recoveryAnswer: req.body?.recoveryAnswer,
+      });
+      if (!result.ok || !result.username) {
+        res.status(result.status ?? 400).json({ error: result.error ?? 'Unable to create account.' });
+        return;
+      }
+      const token = createSession(result.username);
+      await flushDbToRemote();
+      setSessionCookie(req, res, token);
+      res.status(201).json({
+        authenticated: true,
+        username: result.username,
+        displayName: result.displayName,
+        token,
+        recoveryCode: result.recoveryCode,
+        storageMode: getStorageBackendInfo().mode,
+      });
+    } catch (err) {
+      handleDbError(res, err, 'Unable to complete account setup.');
     }
-    const token = createSession(result.username);
-    setSessionCookie(req, res, token);
-    res.status(201).json({
-      authenticated: true,
-      username: result.username,
-      displayName: result.displayName,
-      token,
-      recoveryCode: result.recoveryCode,
-    });
   });
 
-  app.post('/api/auth/login', requireCsrfHeader, (req, res) => {
+  app.post('/api/auth/login', requireCsrfHeader, async (req, res) => {
     const ip = req.ip || 'local';
     const rate = checkLoginRateLimit(ip);
     if (!rate.allowed) {
@@ -219,28 +262,34 @@ export function createApiApp(options: CreateApiAppOptions = {}): express.Express
       return;
     }
 
-    const username = typeof req.body?.username === 'string' ? req.body.username : '';
-    const password = typeof req.body?.password === 'string' ? req.body.password : '';
+    try {
+      const username = typeof req.body?.username === 'string' ? req.body.username : '';
+      const password = typeof req.body?.password === 'string' ? req.body.password : '';
 
-    const result = verifyOwnerLogin(username, password);
-    if (!result.ok || !result.username) {
-      recordLoginFailure(ip);
-      res.status(401).json({ error: 'Invalid username or password.' });
-      return;
+      const result = verifyOwnerLogin(username, password);
+      if (!result.ok || !result.username) {
+        recordLoginFailure(ip);
+        res.status(401).json({ error: 'Invalid username or password.' });
+        return;
+      }
+
+      resetLoginRateLimit(ip);
+      const token = createSession(result.username);
+      await flushDbToRemote();
+      setSessionCookie(req, res, token);
+      const meta = getAccountMetadata(result.username);
+      res.json({
+        authenticated: true,
+        username: result.username,
+        displayName: meta.displayName,
+        token,
+        hasRecoverySetup: meta.hasRecoverySetup,
+        recoveryQuestion: meta.recoveryQuestion,
+        storageMode: getStorageBackendInfo().mode,
+      });
+    } catch (err) {
+      handleDbError(res, err, 'Unable to establish authenticated session.');
     }
-
-    resetLoginRateLimit(ip);
-    const token = createSession(result.username);
-    setSessionCookie(req, res, token);
-    const meta = getAccountMetadata(result.username);
-    res.json({
-      authenticated: true,
-      username: result.username,
-      displayName: meta.displayName,
-      token,
-      hasRecoverySetup: meta.hasRecoverySetup,
-      recoveryQuestion: meta.recoveryQuestion,
-    });
   });
 
   app.post('/api/auth/recovery-options', requireCsrfHeader, (req, res) => {
@@ -249,7 +298,7 @@ export function createApiApp(options: CreateApiAppOptions = {}): express.Express
     res.json(optionsPayload);
   });
 
-  app.post('/api/auth/reset-password', requireCsrfHeader, (req, res) => {
+  app.post('/api/auth/reset-password', requireCsrfHeader, async (req, res) => {
     const ip = req.ip || 'local';
     const rate = checkLoginRateLimit(ip);
     if (!rate.allowed) {
@@ -259,80 +308,103 @@ export function createApiApp(options: CreateApiAppOptions = {}): express.Express
       return;
     }
 
-    const result = resetUserPassword({
-      username: req.body?.username,
-      method: req.body?.method,
-      recoveryAnswer: req.body?.recoveryAnswer,
-      recoveryCode: req.body?.recoveryCode,
-      newPassword: req.body?.newPassword,
-    });
+    try {
+      const result = resetUserPassword({
+        username: req.body?.username,
+        method: req.body?.method,
+        recoveryAnswer: req.body?.recoveryAnswer,
+        recoveryCode: req.body?.recoveryCode,
+        newPassword: req.body?.newPassword,
+      });
 
-    if (!result.ok || !result.username) {
-      recordLoginFailure(ip);
-      res.status(result.status ?? 400).json({ error: result.error ?? 'Unable to reset password.' });
-      return;
+      if (!result.ok || !result.username) {
+        recordLoginFailure(ip);
+        res.status(result.status ?? 400).json({ error: result.error ?? 'Unable to reset password.' });
+        return;
+      }
+
+      resetLoginRateLimit(ip);
+      const token = createSession(result.username);
+      await flushDbToRemote();
+      setSessionCookie(req, res, token);
+      const meta = getAccountMetadata(result.username);
+      res.json({
+        authenticated: true,
+        username: result.username,
+        displayName: meta.displayName,
+        token,
+        hasRecoverySetup: meta.hasRecoverySetup,
+        recoveryQuestion: meta.recoveryQuestion,
+        storageMode: getStorageBackendInfo().mode,
+      });
+    } catch (err) {
+      handleDbError(res, err, 'Unable to save password reset.');
     }
-
-    resetLoginRateLimit(ip);
-    const token = createSession(result.username);
-    setSessionCookie(req, res, token);
-    const meta = getAccountMetadata(result.username);
-    res.json({
-      authenticated: true,
-      username: result.username,
-      displayName: meta.displayName,
-      token,
-      hasRecoverySetup: meta.hasRecoverySetup,
-      recoveryQuestion: meta.recoveryQuestion,
-    });
   });
 
-  app.post('/api/auth/logout', requireCsrfHeader, (req, res) => {
-    const token = extractSessionToken(req);
-    revokeSession(token);
-    clearSessionCookie(req, res);
-    res.json({ ok: true });
+  app.post('/api/auth/logout', requireCsrfHeader, async (req, res) => {
+    try {
+      const token = extractSessionToken(req);
+      revokeSession(token);
+      await flushDbToRemote().catch(() => undefined);
+      clearSessionCookie(req, res);
+      res.json({ ok: true });
+    } catch {
+      clearSessionCookie(req, res);
+      res.json({ ok: true });
+    }
   });
 
-  app.post('/api/auth/password', requireCsrfHeader, requireAuth, (req, res) => {
-    const username = extractAuthUser(req);
-    const currentPassword =
-      typeof req.body?.currentPassword === 'string' ? req.body.currentPassword : '';
-    const newPassword = typeof req.body?.newPassword === 'string' ? req.body.newPassword : '';
+  app.post('/api/auth/password', requireCsrfHeader, requireAuth, async (req, res) => {
+    try {
+      const username = extractAuthUser(req);
+      const currentPassword =
+        typeof req.body?.currentPassword === 'string' ? req.body.currentPassword : '';
+      const newPassword = typeof req.body?.newPassword === 'string' ? req.body.newPassword : '';
 
-    const result = changeUserPassword(username, currentPassword, newPassword);
-    if (!result.ok) {
-      res.status(result.status ?? 400).json({ error: result.error ?? 'Failed to update password.' });
-      return;
+      const result = changeUserPassword(username, currentPassword, newPassword);
+      if (!result.ok) {
+        res.status(result.status ?? 400).json({ error: result.error ?? 'Failed to update password.' });
+        return;
+      }
+
+      const freshToken = createSession(username);
+      await flushDbToRemote();
+      setSessionCookie(req, res, freshToken);
+      res.json({ ok: true, token: freshToken, confirmed: true });
+    } catch (err) {
+      handleDbError(res, err, 'Failed to confirm password update in database.');
     }
-
-    const freshToken = createSession(username);
-    setSessionCookie(req, res, freshToken);
-    res.json({ ok: true, token: freshToken });
   });
 
-  app.post('/api/auth/recovery-settings', requireCsrfHeader, requireAuth, (req, res) => {
-    const username = extractAuthUser(req);
-    const result = updateUserRecoverySettings(username, {
-      currentPassword: req.body?.currentPassword,
-      recoveryQuestion: req.body?.recoveryQuestion,
-      recoveryAnswer: req.body?.recoveryAnswer,
-      regenerateRecoveryCode: req.body?.regenerateRecoveryCode,
-    });
+  app.post('/api/auth/recovery-settings', requireCsrfHeader, requireAuth, async (req, res) => {
+    try {
+      const username = extractAuthUser(req);
+      const result = updateUserRecoverySettings(username, {
+        currentPassword: req.body?.currentPassword,
+        recoveryQuestion: req.body?.recoveryQuestion,
+        recoveryAnswer: req.body?.recoveryAnswer,
+        regenerateRecoveryCode: req.body?.regenerateRecoveryCode,
+      });
 
-    if (!result.ok) {
-      res
-        .status(result.status ?? 400)
-        .json({ error: result.error ?? 'Failed to update recovery settings.' });
-      return;
+      if (!result.ok) {
+        res
+          .status(result.status ?? 400)
+          .json({ error: result.error ?? 'Failed to update recovery settings.' });
+        return;
+      }
+
+      await flushDbToRemote();
+      res.json({
+        ok: true,
+        confirmed: true,
+        recoveryCode: result.recoveryCode,
+        recoveryQuestion: result.recoveryQuestion,
+        hasRecoverySetup: true,
+      });
+    } catch (err) {
+      handleDbError(res, err, 'Failed to confirm recovery settings in database.');
     }
-
-    res.json({
-      ok: true,
-      recoveryCode: result.recoveryCode,
-      recoveryQuestion: result.recoveryQuestion,
-      hasRecoverySetup: true,
-    });
   });
 
   // ── Real-Time Cross-Device Sync Stream (Authenticated SSE, Per-User) ───
@@ -346,7 +418,7 @@ export function createApiApp(options: CreateApiAppOptions = {}): express.Express
     const slot = getUserWorkspaceSlot(db, authUser);
 
     // Serverless runtimes (Vercel) cannot hold indefinite open sockets without timing out (HTTP 504).
-    // Send the current revision frame and signal the client to use gentle focus/interval polling instead.
+    // Send the latest DB revision frame immediately and let the client run lightweight fast polling.
     if (isServerless) {
       res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
       res.setHeader('Cache-Control', 'no-cache, no-transform');
@@ -418,10 +490,11 @@ export function createApiApp(options: CreateApiAppOptions = {}): express.Express
       workspace: slot.workspace,
       revision: slot.revision,
       updatedAt: slot.updatedAt,
+      storageMode: getStorageBackendInfo().mode,
     });
   });
 
-  app.post('/api/workspace/mutate', requireCsrfHeader, requireAuth, (req, res) => {
+  app.post('/api/workspace/mutate', requireCsrfHeader, requireAuth, async (req, res) => {
     const authUser = extractAuthUser(req);
     const op = req.body?.op as WorkspaceMutationOp | undefined;
     const payload =
@@ -439,7 +512,7 @@ export function createApiApp(options: CreateApiAppOptions = {}): express.Express
     }
 
     try {
-      const outcome = runWorkspaceTransaction(
+      const outcome = await runDurableWorkspaceTransaction(
         (draft) => applyWorkspaceMutation(draft, op, payload),
         { clientId, mutationId, username: authUser }
       );
@@ -448,17 +521,19 @@ export function createApiApp(options: CreateApiAppOptions = {}): express.Express
         revision: outcome.revision,
         updatedAt: outcome.updatedAt,
         duplicate: outcome.duplicate,
+        confirmed: true,
+        storageMode: getStorageBackendInfo().mode,
       });
     } catch (err) {
       if (err instanceof WorkspaceMutationError) {
         res.status(err.status).json({ error: err.message });
         return;
       }
-      res.status(500).json({ error: 'Unable to save changes to the ledger.' });
+      handleDbError(res, err, 'Unable to save changes to the ledger.');
     }
   });
 
-  app.put('/api/workspace', requireCsrfHeader, requireAuth, (req, res) => {
+  app.put('/api/workspace', requireCsrfHeader, requireAuth, async (req, res) => {
     const authUser = extractAuthUser(req);
     const validated = validateWorkspaceImport(req.body?.workspace);
     if (!validated) {
@@ -473,55 +548,67 @@ export function createApiApp(options: CreateApiAppOptions = {}): express.Express
     const force = req.body?.force === true;
     const clientId = extractClientId(req);
 
-    const current = readDb();
-    const currentSlot = getUserWorkspaceSlot(current, authUser);
-    if (!force && baseRevision !== undefined && baseRevision !== currentSlot.revision) {
-      res.status(409).json({
-        error: 'Workspace was updated on another device. Synced latest data.',
-        workspace: currentSlot.workspace,
-        revision: currentSlot.revision,
-        updatedAt: currentSlot.updatedAt,
+    try {
+      const current = readDb();
+      const currentSlot = getUserWorkspaceSlot(current, authUser);
+      if (!force && baseRevision !== undefined && baseRevision !== currentSlot.revision) {
+        res.status(409).json({
+          error: 'Workspace was updated on another device. Synced latest data.',
+          workspace: currentSlot.workspace,
+          revision: currentSlot.revision,
+          updatedAt: currentSlot.updatedAt,
+        });
+        return;
+      }
+
+      const outcome = await runDurableWorkspaceTransaction(
+        (draft) => {
+          draft.workspace = {
+            ...validated,
+            settings: {
+              ...validated.settings,
+              currency: 'INR',
+            },
+          };
+        },
+        { clientId, username: authUser }
+      );
+
+      res.json({
+        workspace: outcome.workspace,
+        revision: outcome.revision,
+        updatedAt: outcome.updatedAt,
+        confirmed: true,
+        storageMode: getStorageBackendInfo().mode,
       });
-      return;
+    } catch (err) {
+      handleDbError(res, err, 'Unable to save workspace to the database.');
     }
-
-    const outcome = runWorkspaceTransaction(
-      (draft) => {
-        draft.workspace = {
-          ...validated,
-          settings: {
-            ...validated.settings,
-            currency: 'INR',
-          },
-        };
-      },
-      { clientId, username: authUser }
-    );
-
-    res.json({
-      workspace: outcome.workspace,
-      revision: outcome.revision,
-      updatedAt: outcome.updatedAt,
-    });
   });
 
-  app.post('/api/workspace/clear', requireCsrfHeader, requireAuth, (req, res) => {
+  app.post('/api/workspace/clear', requireCsrfHeader, requireAuth, async (req, res) => {
     const authUser = extractAuthUser(req);
     const clientId = extractClientId(req);
     const meta = getAccountMetadata(authUser);
-    const outcome = runWorkspaceTransaction(
-      (draft) => {
-        const currentName = draft.workspace.profile.name || meta.displayName || 'Personal Ledger';
-        const currentEmail = draft.workspace.profile.email || '';
-        draft.workspace = createEmptyWorkspace(currentName, currentEmail);
-      },
-      { clientId, username: authUser }
-    );
-    res.json({
-      workspace: outcome.workspace,
-      revision: outcome.revision,
-      updatedAt: outcome.updatedAt,
-    });
+    try {
+      const outcome = await runDurableWorkspaceTransaction(
+        (draft) => {
+          const currentName = draft.workspace.profile.name || meta.displayName || 'Personal Ledger';
+          const currentEmail = draft.workspace.profile.email || '';
+          draft.workspace = createEmptyWorkspace(currentName, currentEmail);
+        },
+        { clientId, username: authUser }
+      );
+      res.json({
+        workspace: outcome.workspace,
+        revision: outcome.revision,
+        updatedAt: outcome.updatedAt,
+        confirmed: true,
+        storageMode: getStorageBackendInfo().mode,
+      });
+    } catch (err) {
+      handleDbError(res, err, 'Unable to clear workspace in the database.');
+    }
   });
 
   // ── Transactional Loan & Debt Management Routes ─────────────────────────
@@ -531,12 +618,12 @@ export function createApiApp(options: CreateApiAppOptions = {}): express.Express
       res.status(err.status).json({ error: err.message });
       return;
     }
-    res.status(500).json({ error: 'Unable to complete loan transaction.' });
+    handleDbError(res, err, 'Unable to complete loan transaction.');
   };
 
-  app.post('/api/loans', requireCsrfHeader, requireAuth, (req, res) => {
+  app.post('/api/loans', requireCsrfHeader, requireAuth, async (req, res) => {
     try {
-      const outcome = runWorkspaceTransaction(
+      const outcome = await runDurableWorkspaceTransaction(
         (draft) => createLoanTx(draft, req.body ?? {}),
         { clientId: extractClientId(req), username: extractAuthUser(req) }
       );
@@ -545,15 +632,16 @@ export function createApiApp(options: CreateApiAppOptions = {}): express.Express
         workspace: outcome.workspace,
         revision: outcome.revision,
         updatedAt: outcome.updatedAt,
+        confirmed: true,
       });
     } catch (err) {
       handleLoanError(res, err);
     }
   });
 
-  app.post('/api/loans/funds-correction', requireCsrfHeader, requireAuth, (req, res) => {
+  app.post('/api/loans/funds-correction', requireCsrfHeader, requireAuth, async (req, res) => {
     try {
-      const outcome = runWorkspaceTransaction(
+      const outcome = await runDurableWorkspaceTransaction(
         (draft) => manualFundsCorrectionTx(draft, req.body ?? {}),
         { clientId: extractClientId(req), username: extractAuthUser(req) }
       );
@@ -562,15 +650,16 @@ export function createApiApp(options: CreateApiAppOptions = {}): express.Express
         workspace: outcome.workspace,
         revision: outcome.revision,
         updatedAt: outcome.updatedAt,
+        confirmed: true,
       });
     } catch (err) {
       handleLoanError(res, err);
     }
   });
 
-  app.put('/api/loans/:id', requireCsrfHeader, requireAuth, (req, res) => {
+  app.put('/api/loans/:id', requireCsrfHeader, requireAuth, async (req, res) => {
     try {
-      const outcome = runWorkspaceTransaction(
+      const outcome = await runDurableWorkspaceTransaction(
         (draft) => updateLoanTx(draft, req.params.id, req.body ?? {}),
         { clientId: extractClientId(req), username: extractAuthUser(req) }
       );
@@ -579,16 +668,17 @@ export function createApiApp(options: CreateApiAppOptions = {}): express.Express
         workspace: outcome.workspace,
         revision: outcome.revision,
         updatedAt: outcome.updatedAt,
+        confirmed: true,
       });
     } catch (err) {
       handleLoanError(res, err);
     }
   });
 
-  app.delete('/api/loans/:id', requireCsrfHeader, requireAuth, (req, res) => {
+  app.delete('/api/loans/:id', requireCsrfHeader, requireAuth, async (req, res) => {
     try {
       const removeLinked = req.query.keepTransactions !== 'true';
-      const outcome = runWorkspaceTransaction(
+      const outcome = await runDurableWorkspaceTransaction(
         (draft) => deleteLoanTx(draft, req.params.id, removeLinked),
         { clientId: extractClientId(req), username: extractAuthUser(req) }
       );
@@ -596,15 +686,16 @@ export function createApiApp(options: CreateApiAppOptions = {}): express.Express
         workspace: outcome.workspace,
         revision: outcome.revision,
         updatedAt: outcome.updatedAt,
+        confirmed: true,
       });
     } catch (err) {
       handleLoanError(res, err);
     }
   });
 
-  app.post('/api/loans/:id/payments', requireCsrfHeader, requireAuth, (req, res) => {
+  app.post('/api/loans/:id/payments', requireCsrfHeader, requireAuth, async (req, res) => {
     try {
-      const outcome = runWorkspaceTransaction(
+      const outcome = await runDurableWorkspaceTransaction(
         (draft) => recordLoanPaymentTx(draft, req.params.id, req.body ?? {}),
         { clientId: extractClientId(req), username: extractAuthUser(req) }
       );
@@ -614,32 +705,39 @@ export function createApiApp(options: CreateApiAppOptions = {}): express.Express
         workspace: outcome.workspace,
         revision: outcome.revision,
         updatedAt: outcome.updatedAt,
+        confirmed: true,
       });
     } catch (err) {
       handleLoanError(res, err);
     }
   });
 
-  app.delete('/api/loans/:id/payments/:paymentId', requireCsrfHeader, requireAuth, (req, res) => {
-    try {
-      const outcome = runWorkspaceTransaction(
-        (draft) => deleteLoanPaymentTx(draft, req.params.id, req.params.paymentId),
-        { clientId: extractClientId(req), username: extractAuthUser(req) }
-      );
-      res.json({
-        loan: outcome.result,
-        workspace: outcome.workspace,
-        revision: outcome.revision,
-        updatedAt: outcome.updatedAt,
-      });
-    } catch (err) {
-      handleLoanError(res, err);
+  app.delete(
+    '/api/loans/:id/payments/:paymentId',
+    requireCsrfHeader,
+    requireAuth,
+    async (req, res) => {
+      try {
+        const outcome = await runDurableWorkspaceTransaction(
+          (draft) => deleteLoanPaymentTx(draft, req.params.id, req.params.paymentId),
+          { clientId: extractClientId(req), username: extractAuthUser(req) }
+        );
+        res.json({
+          loan: outcome.result,
+          workspace: outcome.workspace,
+          revision: outcome.revision,
+          updatedAt: outcome.updatedAt,
+          confirmed: true,
+        });
+      } catch (err) {
+        handleLoanError(res, err);
+      }
     }
-  });
+  );
 
-  app.post('/api/loans/:id/adjust', requireCsrfHeader, requireAuth, (req, res) => {
+  app.post('/api/loans/:id/adjust', requireCsrfHeader, requireAuth, async (req, res) => {
     try {
-      const outcome = runWorkspaceTransaction(
+      const outcome = await runDurableWorkspaceTransaction(
         (draft) => adjustLoanBalanceTx(draft, req.params.id, req.body ?? {}),
         { clientId: extractClientId(req), username: extractAuthUser(req) }
       );
@@ -648,6 +746,7 @@ export function createApiApp(options: CreateApiAppOptions = {}): express.Express
         workspace: outcome.workspace,
         revision: outcome.revision,
         updatedAt: outcome.updatedAt,
+        confirmed: true,
       });
     } catch (err) {
       handleLoanError(res, err);
@@ -661,12 +760,12 @@ export function createApiApp(options: CreateApiAppOptions = {}): express.Express
       res.status(err.status).json({ error: err.message });
       return;
     }
-    res.status(500).json({ error: 'Unable to complete salary or recurring expense update.' });
+    handleDbError(res, err, 'Unable to complete salary or recurring expense update.');
   };
 
-  app.put('/api/salary/config', requireCsrfHeader, requireAuth, (req, res) => {
+  app.put('/api/salary/config', requireCsrfHeader, requireAuth, async (req, res) => {
     try {
-      const outcome = runWorkspaceTransaction(
+      const outcome = await runDurableWorkspaceTransaction(
         (draft) => saveSalaryConfigTx(draft, req.body ?? {}),
         { clientId: extractClientId(req), username: extractAuthUser(req) }
       );
@@ -675,15 +774,16 @@ export function createApiApp(options: CreateApiAppOptions = {}): express.Express
         workspace: outcome.workspace,
         revision: outcome.revision,
         updatedAt: outcome.updatedAt,
+        confirmed: true,
       });
     } catch (err) {
       handleSalaryError(res, err);
     }
   });
 
-  app.post('/api/salary/records', requireCsrfHeader, requireAuth, (req, res) => {
+  app.post('/api/salary/records', requireCsrfHeader, requireAuth, async (req, res) => {
     try {
-      const outcome = runWorkspaceTransaction(
+      const outcome = await runDurableWorkspaceTransaction(
         (draft) => upsertSalaryRecordTx(draft, req.body ?? {}),
         { clientId: extractClientId(req), username: extractAuthUser(req) }
       );
@@ -692,32 +792,39 @@ export function createApiApp(options: CreateApiAppOptions = {}): express.Express
         workspace: outcome.workspace,
         revision: outcome.revision,
         updatedAt: outcome.updatedAt,
+        confirmed: true,
       });
     } catch (err) {
       handleSalaryError(res, err);
     }
   });
 
-  app.post('/api/salary/records/:id/mark-received', requireCsrfHeader, requireAuth, (req, res) => {
-    try {
-      const outcome = runWorkspaceTransaction(
-        (draft) => markSalaryReceivedTx(draft, req.params.id, req.body ?? {}),
-        { clientId: extractClientId(req), username: extractAuthUser(req) }
-      );
-      res.json({
-        record: outcome.result,
-        workspace: outcome.workspace,
-        revision: outcome.revision,
-        updatedAt: outcome.updatedAt,
-      });
-    } catch (err) {
-      handleSalaryError(res, err);
+  app.post(
+    '/api/salary/records/:id/mark-received',
+    requireCsrfHeader,
+    requireAuth,
+    async (req, res) => {
+      try {
+        const outcome = await runDurableWorkspaceTransaction(
+          (draft) => markSalaryReceivedTx(draft, req.params.id, req.body ?? {}),
+          { clientId: extractClientId(req), username: extractAuthUser(req) }
+        );
+        res.json({
+          record: outcome.result,
+          workspace: outcome.workspace,
+          revision: outcome.revision,
+          updatedAt: outcome.updatedAt,
+          confirmed: true,
+        });
+      } catch (err) {
+        handleSalaryError(res, err);
+      }
     }
-  });
+  );
 
-  app.delete('/api/salary/records/:id', requireCsrfHeader, requireAuth, (req, res) => {
+  app.delete('/api/salary/records/:id', requireCsrfHeader, requireAuth, async (req, res) => {
     try {
-      const outcome = runWorkspaceTransaction(
+      const outcome = await runDurableWorkspaceTransaction(
         (draft) => deleteSalaryRecordTx(draft, req.params.id),
         { clientId: extractClientId(req), username: extractAuthUser(req) }
       );
@@ -725,15 +832,16 @@ export function createApiApp(options: CreateApiAppOptions = {}): express.Express
         workspace: outcome.workspace,
         revision: outcome.revision,
         updatedAt: outcome.updatedAt,
+        confirmed: true,
       });
     } catch (err) {
       handleSalaryError(res, err);
     }
   });
 
-  app.post('/api/recurring/:id/record-month', requireCsrfHeader, requireAuth, (req, res) => {
+  app.post('/api/recurring/:id/record-month', requireCsrfHeader, requireAuth, async (req, res) => {
     try {
-      const outcome = runWorkspaceTransaction(
+      const outcome = await runDurableWorkspaceTransaction(
         (draft) => recordRecurringForMonthTx(draft, req.params.id, req.body ?? {}),
         { clientId: extractClientId(req), username: extractAuthUser(req) }
       );
@@ -742,6 +850,7 @@ export function createApiApp(options: CreateApiAppOptions = {}): express.Express
         workspace: outcome.workspace,
         revision: outcome.revision,
         updatedAt: outcome.updatedAt,
+        confirmed: true,
       });
     } catch (err) {
       handleSalaryError(res, err);

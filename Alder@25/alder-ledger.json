@@ -1,0 +1,186 @@
+{
+  "owner": null,
+  "users": [],
+  "sessions": [
+    {
+      "tokenHash": "a6bcc643c6fa4b3e921bda93dfd0cbde227938558f8fd8f69f991ba24062be35",
+      "username": "charan",
+      "expiresAt": 1797920621317
+    },
+    {
+      "tokenHash": "c72af204962f0f5ed083440f0c47c2e7a3e7c2d294ecea409edcfe4772b2b9b1",
+      "username": "charan",
+      "expiresAt": 1797365421519
+    },
+    {
+      "tokenHash": "25428ef9ec862702d65c7dd33123703f618c8823f821394b83157b5194b511ae",
+      "username": "charan",
+      "expiresAt": 1797365507189
+    }
+  ],
+  "revokedSessions": [
+    {
+      "tokenHash": "3e918bd0786f5066e515e4052a78c1ee4a529e7975543c54f4d166dd0320aadc",
+      "expiresAt": 1797365506952
+    }
+  ],
+  "workspace": {
+    "profile": {
+      "name": "Personal Ledger",
+      "email": "",
+      "monthlyIncomeTarget": 0
+    },
+    "settings": {
+      "currency": "INR",
+      "theme": "light",
+      "hideBalances": false,
+      "startOfWeek": "monday"
+    },
+    "categories": [
+      {
+        "id": "cat-rent",
+        "name": "Rent",
+        "type": "expense",
+        "color": "#44403C",
+        "icon": "🏠"
+      },
+      {
+        "id": "cat-fuel",
+        "name": "Fuel & Transportation",
+        "type": "expense",
+        "color": "#334155",
+        "icon": "⛽"
+      },
+      {
+        "id": "cat-movies",
+        "name": "Movies & Entertainment",
+        "type": "expense",
+        "color": "#6D28D9",
+        "icon": "🎬"
+      },
+      {
+        "id": "cat-food",
+        "name": "Food & Dining",
+        "type": "expense",
+        "color": "#15803D",
+        "icon": "🍔"
+      },
+      {
+        "id": "cat-groceries",
+        "name": "Groceries & Shopping",
+        "type": "expense",
+        "color": "#B45309",
+        "icon": "🛒"
+      },
+      {
+        "id": "cat-utilities",
+        "name": "Electricity & Utilities",
+        "type": "expense",
+        "color": "#0369A1",
+        "icon": "💡"
+      },
+      {
+        "id": "cat-mobile",
+        "name": "Mobile & Internet",
+        "type": "expense",
+        "color": "#0284C7",
+        "icon": "📱"
+      },
+      {
+        "id": "cat-health",
+        "name": "Medical & Healthcare",
+        "type": "expense",
+        "color": "#0F766E",
+        "icon": "🏥"
+      },
+      {
+        "id": "cat-emi",
+        "name": "EMIs & Installments",
+        "type": "expense",
+        "color": "#9A3412",
+        "icon": "💳"
+      },
+      {
+        "id": "cat-personal",
+        "name": "Personal & Miscellaneous",
+        "type": "expense",
+        "color": "#78716C",
+        "icon": "🤝"
+      },
+      {
+        "id": "cat-salary",
+        "name": "Monthly Salary",
+        "type": "income",
+        "color": "#15803D",
+        "icon": "💼"
+      },
+      {
+        "id": "cat-bonus",
+        "name": "Bonus & Incentives",
+        "type": "income",
+        "color": "#166534",
+        "icon": "🎯"
+      },
+      {
+        "id": "cat-freelance",
+        "name": "Freelance & Consulting",
+        "type": "income",
+        "color": "#0F766E",
+        "icon": "💻"
+      },
+      {
+        "id": "cat-investments",
+        "name": "Dividends & Interest",
+        "type": "income",
+        "color": "#334155",
+        "icon": "📈"
+      },
+      {
+        "id": "cat-other-inc",
+        "name": "Other Income",
+        "type": "income",
+        "color": "#57534E",
+        "icon": "✨"
+      },
+      {
+        "id": "cat-loan-in",
+        "name": "Loan & Repayment Inflow",
+        "type": "income",
+        "color": "#0F766E"
+      },
+      {
+        "id": "cat-loan-out",
+        "name": "Loan & Repayment Outflow",
+        "type": "expense",
+        "color": "#9A3412"
+      }
+    ],
+    "transactions": [],
+    "budgets": [],
+    "subscriptions": [],
+    "goals": [],
+    "journal": [],
+    "loans": [],
+    "salaryConfig": {
+      "fixedAmount": 0,
+      "payDay": 1,
+      "source": "",
+      "paymentMethod": "Bank Transfer",
+      "notes": ""
+    },
+    "salaryHistory": []
+  },
+  "revision": 8,
+  "updatedAt": "2026-12-15T08:07:14.955Z",
+  "appliedMutationIds": [
+    "mut-1797322057116-9ya2rm",
+    "mut-1797322058115-jkam8n",
+    "mut-1797322058691-vjmekz",
+    "mut-1797322059467-dnpb9q",
+    "mut-1797322061027-0mqgj4",
+    "mut-1797322062227-t4lhlq",
+    "mut-1797322063483-o4nrsl",
+    "mut-1797322065243-6y4c1z"
+  ],
+  "userWorkspaces": {}
+}
