@@ -10,8 +10,8 @@ import {
 import { createEmptyWorkspace } from '../src/data/seedData.ts';
 
 const SESSION_COOKIE = 'alder_sid';
-const SESSION_TTL_MS = 12 * 60 * 60 * 1000; // 12-hour server-side sliding session lifetime
-const SESSION_SLIDING_WINDOW_MS = 11 * 60 * 60 * 1000; // Renew sliding lifetime on active requests
+const SESSION_TTL_MS = 24 * 60 * 60 * 1000; // 24-hour server-side sliding session lifetime
+const SESSION_SLIDING_WINDOW_MS = 20 * 60 * 60 * 1000; // Renew sliding session when < 20h left
 const MAX_CONCURRENT_SESSIONS_PER_USER = 12;
 const RATE_WINDOW_MS = 15 * 60 * 1000; // 15 minutes
 const MAX_FAILED_ATTEMPTS = 15;
@@ -27,15 +27,50 @@ const loginRateMap = new Map<string, RateEntry>();
 let ephemeralSigningKey: Buffer | null = null;
 const revokedSignedTokens = new Map<string, number>();
 
+export function resetEphemeralSigningKeyForTests(): void {
+  ephemeralSigningKey = null;
+}
+
 function getSessionSigningKey(): Buffer {
   const configured = (process.env.SESSION_SECRET ?? '').trim();
   if (configured.length > 0) {
     return crypto.createHash('sha256').update(configured).digest();
   }
-  if (!ephemeralSigningKey) {
-    ephemeralSigningKey = crypto.randomBytes(32);
+
+  // Derive consistently across all serverless containers when shared remote DB credentials are configured
+  const remoteToken = (
+    process.env.UPSTASH_REDIS_REST_TOKEN ??
+    process.env.KV_REST_API_TOKEN ??
+    ''
+  ).trim();
+  if (remoteToken.length > 0) {
+    return crypto.createHmac('sha256', remoteToken).update('alder-session-signing-v1').digest();
   }
-  return ephemeralSigningKey;
+
+  const envOwnerPassword = (process.env.OWNER_PASSWORD ?? '').trim();
+  if (envOwnerPassword.length > 0) {
+    return crypto
+      .createHmac('sha256', envOwnerPassword)
+      .update('alder-owner-session-signing-v1')
+      .digest();
+  }
+
+  // Persist a runtime-generated 256-bit random key in the database so server restarts share the same key
+  try {
+    const db = readDb();
+    if (db.sessionSigningKey && /^[a-f0-9]{64}$/i.test(db.sessionSigningKey)) {
+      return Buffer.from(db.sessionSigningKey, 'hex');
+    }
+    const generated = crypto.randomBytes(32);
+    db.sessionSigningKey = generated.toString('hex');
+    writeDb(db);
+    return generated;
+  } catch {
+    if (!ephemeralSigningKey) {
+      ephemeralSigningKey = crypto.randomBytes(32);
+    }
+    return ephemeralSigningKey;
+  }
 }
 
 function signSessionToken(username: string, expiresAt: number): string {
@@ -894,7 +929,9 @@ export function clearSessionCookie(req: Request, res: Response): void {
   res.setHeader('Set-Cookie', parts.join('; '));
 }
 
-export function getAuthenticatedSession(req: Request): { username: string; token: string } | null {
+export function getAuthenticatedSession(
+  req: Request
+): { username: string; token: string; expiresAt: number } | null {
   const token = extractSessionToken(req);
   if (!token) return null;
   const tokenHash = sha256Hex(token);
@@ -917,16 +954,36 @@ export function getAuthenticatedSession(req: Request): { username: string; token
       match.expiresAt = now + SESSION_TTL_MS;
       writeDb(db);
     }
-    return { username: match.username, token };
+    return { username: match.username, token, expiresAt: match.expiresAt };
   }
 
   // Stateless HMAC-SHA256 verification for serverless cold-start instances (e.g. Vercel)
   const verified = verifySignedSessionToken(token);
   if (verified) {
-    return { username: verified.username, token };
+    return { username: verified.username, token, expiresAt: verified.expiresAt };
   }
 
   return null;
+}
+
+/**
+ * Slides the signed browser-session cookie forward when remaining lifetime drops below
+ * SESSION_SLIDING_WINDOW_MS so long active sessions stay logged in seamlessly without
+ * ever converting the cookie into a persistent cross-browser-session cookie.
+ */
+export function renewSessionIfNeeded(
+  req: Request,
+  res: Response,
+  session: { username: string; token: string; expiresAt: number }
+): { renewed: boolean; token: string } {
+  const verified = verifySignedSessionToken(session.token);
+  const tokenExp = verified?.expiresAt ?? session.expiresAt;
+  if (tokenExp - Date.now() >= SESSION_SLIDING_WINDOW_MS) {
+    return { renewed: false, token: session.token };
+  }
+  const freshToken = createSession(session.username);
+  setSessionCookie(req, res, freshToken);
+  return { renewed: true, token: freshToken };
 }
 
 function isSameOriginHost(req: Request): boolean {

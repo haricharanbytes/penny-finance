@@ -12,6 +12,7 @@ import {
   hasConfiguredCredentials,
   recordLoginFailure,
   registerUserAccount,
+  renewSessionIfNeeded,
   requireAuth,
   requireCsrfHeader,
   resetLoginRateLimit,
@@ -160,9 +161,17 @@ export function createApiApp(options: CreateApiAppOptions = {}): express.Express
 
   // ── Authentication & Account Management Routes ──────────────────────────
 
-  app.get('/api/auth/status', (req, res) => {
+  app.get('/api/auth/status', async (req, res) => {
     const { configured, usesEnvCredentials } = hasConfiguredCredentials();
     const session = getAuthenticatedSession(req);
+    let activeToken: string | undefined;
+    if (session) {
+      const renewal = renewSessionIfNeeded(req, res, session);
+      activeToken = renewal.token;
+      if (renewal.renewed) {
+        await flushDbToRemote().catch(() => undefined);
+      }
+    }
     const meta = session ? getAccountMetadata(session.username) : null;
     res.json({
       authenticated: Boolean(session),
@@ -172,6 +181,7 @@ export function createApiApp(options: CreateApiAppOptions = {}): express.Express
       displayName: meta?.displayName,
       hasRecoverySetup: meta?.hasRecoverySetup,
       recoveryQuestion: meta?.recoveryQuestion,
+      token: activeToken,
       storageMode: getStorageBackendInfo().mode,
     });
   });

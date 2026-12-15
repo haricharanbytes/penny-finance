@@ -415,11 +415,13 @@ function parseDatabaseStateFromRaw(raw) {
     const revokedSessions = Array.isArray(parsed.revokedSessions) ? parsed.revokedSessions.filter(
       (item) => Boolean(item) && typeof item === "object" && typeof item.tokenHash === "string" && typeof item.expiresAt === "number" && Number.isFinite(item.expiresAt)
     ) : [];
+    const sessionSigningKey = typeof parsed.sessionSigningKey === "string" && /^[a-f0-9]{64}$/i.test(parsed.sessionSigningKey) ? parsed.sessionSigningKey : void 0;
     return {
       owner: parsed.owner ?? null,
       users: sanitizeUsers(parsed.users),
       sessions: Array.isArray(parsed.sessions) ? parsed.sessions : [],
       revokedSessions,
+      sessionSigningKey,
       workspace: validWs,
       revision,
       updatedAt,
@@ -665,8 +667,8 @@ async function runDurableWorkspaceTransaction(mutator, options = {}) {
 
 // server/auth.ts
 var SESSION_COOKIE = "alder_sid";
-var SESSION_TTL_MS = 12 * 60 * 60 * 1e3;
-var SESSION_SLIDING_WINDOW_MS = 11 * 60 * 60 * 1e3;
+var SESSION_TTL_MS = 24 * 60 * 60 * 1e3;
+var SESSION_SLIDING_WINDOW_MS = 20 * 60 * 60 * 1e3;
 var MAX_CONCURRENT_SESSIONS_PER_USER = 12;
 var RATE_WINDOW_MS = 15 * 60 * 1e3;
 var MAX_FAILED_ATTEMPTS = 15;
@@ -679,10 +681,29 @@ function getSessionSigningKey() {
   if (configured.length > 0) {
     return crypto.createHash("sha256").update(configured).digest();
   }
-  if (!ephemeralSigningKey) {
-    ephemeralSigningKey = crypto.randomBytes(32);
+  const remoteToken = (process.env.UPSTASH_REDIS_REST_TOKEN ?? process.env.KV_REST_API_TOKEN ?? "").trim();
+  if (remoteToken.length > 0) {
+    return crypto.createHmac("sha256", remoteToken).update("alder-session-signing-v1").digest();
   }
-  return ephemeralSigningKey;
+  const envOwnerPassword = (process.env.OWNER_PASSWORD ?? "").trim();
+  if (envOwnerPassword.length > 0) {
+    return crypto.createHmac("sha256", envOwnerPassword).update("alder-owner-session-signing-v1").digest();
+  }
+  try {
+    const db = readDb();
+    if (db.sessionSigningKey && /^[a-f0-9]{64}$/i.test(db.sessionSigningKey)) {
+      return Buffer.from(db.sessionSigningKey, "hex");
+    }
+    const generated = crypto.randomBytes(32);
+    db.sessionSigningKey = generated.toString("hex");
+    writeDb(db);
+    return generated;
+  } catch {
+    if (!ephemeralSigningKey) {
+      ephemeralSigningKey = crypto.randomBytes(32);
+    }
+    return ephemeralSigningKey;
+  }
 }
 function signSessionToken(username, expiresAt) {
   const payload = JSON.stringify({
@@ -1317,13 +1338,23 @@ function getAuthenticatedSession(req) {
       match.expiresAt = now + SESSION_TTL_MS;
       writeDb(db);
     }
-    return { username: match.username, token };
+    return { username: match.username, token, expiresAt: match.expiresAt };
   }
   const verified = verifySignedSessionToken(token);
   if (verified) {
-    return { username: verified.username, token };
+    return { username: verified.username, token, expiresAt: verified.expiresAt };
   }
   return null;
+}
+function renewSessionIfNeeded(req, res, session) {
+  const verified = verifySignedSessionToken(session.token);
+  const tokenExp = verified?.expiresAt ?? session.expiresAt;
+  if (tokenExp - Date.now() >= SESSION_SLIDING_WINDOW_MS) {
+    return { renewed: false, token: session.token };
+  }
+  const freshToken = createSession(session.username);
+  setSessionCookie(req, res, freshToken);
+  return { renewed: true, token: freshToken };
 }
 function isSameOriginHost(req) {
   const origin = req.headers.origin;
@@ -2987,9 +3018,17 @@ function createApiApp(options = {}) {
     }
     res.status(500).json({ error: fallbackMsg });
   };
-  app2.get("/api/auth/status", (req, res) => {
+  app2.get("/api/auth/status", async (req, res) => {
     const { configured, usesEnvCredentials } = hasConfiguredCredentials();
     const session = getAuthenticatedSession(req);
+    let activeToken;
+    if (session) {
+      const renewal = renewSessionIfNeeded(req, res, session);
+      activeToken = renewal.token;
+      if (renewal.renewed) {
+        await flushDbToRemote().catch(() => void 0);
+      }
+    }
     const meta = session ? getAccountMetadata(session.username) : null;
     res.json({
       authenticated: Boolean(session),
@@ -2999,6 +3038,7 @@ function createApiApp(options = {}) {
       displayName: meta?.displayName,
       hasRecoverySetup: meta?.hasRecoverySetup,
       recoveryQuestion: meta?.recoveryQuestion,
+      token: activeToken,
       storageMode: getStorageBackendInfo().mode
     });
   });

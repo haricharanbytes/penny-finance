@@ -252,6 +252,7 @@ export interface AuthStatusResponse {
   displayName?: string;
   hasRecoverySetup?: boolean;
   recoveryQuestion?: string;
+  token?: string;
 }
 
 export interface FinancialInsight {

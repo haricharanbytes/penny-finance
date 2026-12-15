@@ -11,8 +11,10 @@ import {
   getAuthenticatedSession,
   getRecoveryOptionsForUsername,
   registerUserAccount,
+  renewSessionIfNeeded,
   requireAuth,
   requireCsrfHeader,
+  resetEphemeralSigningKeyForTests,
   resetUserPassword,
   revokeSession,
   setSessionCookie,
@@ -397,6 +399,104 @@ test('requireAuth blocks unauthenticated requests with 401 and authenticates val
     assert.equal(authReq.authUser, 'charan');
   });
 });
+
+test('session signing key persists across restarts and stays identical across serverless containers with KV token', () => {
+  const prevSecret = process.env.SESSION_SECRET;
+  const prevUpstash = process.env.UPSTASH_REDIS_REST_TOKEN;
+  const prevKv = process.env.KV_REST_API_TOKEN;
+  const prevOwnerPw = process.env.OWNER_PASSWORD;
+
+  try {
+    delete process.env.SESSION_SECRET;
+    delete process.env.UPSTASH_REDIS_REST_TOKEN;
+    delete process.env.KV_REST_API_TOKEN;
+    delete process.env.OWNER_PASSWORD;
+
+    // 1. Persisted random DB signing key survives full server process restart
+    withIsolatedDb(() => {
+      resetEphemeralSigningKeyForTests();
+      const token = createSession('charan');
+      const dbBefore = readDb();
+      assert.ok(dbBefore.sessionSigningKey && dbBefore.sessionSigningKey.length === 64);
+
+      // Simulate full process restart (clear in-memory DB cache + ephemeral key)
+      resetDbCacheForTests();
+      resetEphemeralSigningKeyForTests();
+
+      const req = {
+        headers: { cookie: `alder_sid=${encodeURIComponent(token)}` },
+      } as Parameters<typeof getAuthenticatedSession>[0];
+      const session = getAuthenticatedSession(req);
+      assert.ok(session);
+      assert.equal(session?.username, 'charan');
+    });
+
+    // 2. Shared UPSTASH_REDIS_REST_TOKEN derives identical signing key across isolated serverless containers
+    process.env.UPSTASH_REDIS_REST_TOKEN = 'test-shared-upstash-secret-token-xyz';
+    let serverlessToken = '';
+    withIsolatedDb(() => {
+      resetEphemeralSigningKeyForTests();
+      serverlessToken = createSession('charan');
+    });
+    withIsolatedDb(() => {
+      resetEphemeralSigningKeyForTests();
+      const req = {
+        headers: { cookie: `alder_sid=${encodeURIComponent(serverlessToken)}` },
+      } as Parameters<typeof getAuthenticatedSession>[0];
+      const session = getAuthenticatedSession(req);
+      assert.ok(session, 'Second serverless container must validate session issued by first container');
+      assert.equal(session?.username, 'charan');
+    });
+  } finally {
+    if (prevSecret === undefined) delete process.env.SESSION_SECRET;
+    else process.env.SESSION_SECRET = prevSecret;
+    if (prevUpstash === undefined) delete process.env.UPSTASH_REDIS_REST_TOKEN;
+    else process.env.UPSTASH_REDIS_REST_TOKEN = prevUpstash;
+    if (prevKv === undefined) delete process.env.KV_REST_API_TOKEN;
+    else process.env.KV_REST_API_TOKEN = prevKv;
+    if (prevOwnerPw === undefined) delete process.env.OWNER_PASSWORD;
+    else process.env.OWNER_PASSWORD = prevOwnerPw;
+    resetEphemeralSigningKeyForTests();
+  }
+});
+
+test('renewSessionIfNeeded slides aging sessions with a browser-session HttpOnly cookie without Max-Age/Expires', () => {
+  withIsolatedDb(() => {
+    const token = createSession('charan');
+    let setCookieHeader = '';
+    const req = {
+      secure: true,
+      headers: { 'x-forwarded-proto': 'https' },
+    } as unknown as Parameters<typeof renewSessionIfNeeded>[0];
+    const res = {
+      setHeader(name: string, value: string) {
+        if (name.toLowerCase() === 'set-cookie') setCookieHeader = value;
+      },
+    } as unknown as Parameters<typeof renewSessionIfNeeded>[1];
+
+    // Brand-new token (> 20h remaining) does not need unnecessary re-issue
+    const freshCheck = renewSessionIfNeeded(req, res, {
+      username: 'charan',
+      token,
+      expiresAt: Date.now() + 23 * 60 * 60 * 1000,
+    });
+    assert.equal(freshCheck.renewed, false);
+
+    // Aging session (< 20h remaining) slides forward cleanly with a browser-session cookie
+    const agingCheck = renewSessionIfNeeded(req, res, {
+      username: 'charan',
+      token: 'legacy-session-token-placeholder',
+      expiresAt: Date.now() + 5 * 60 * 60 * 1000,
+    });
+    assert.equal(agingCheck.renewed, true);
+    assert.ok(agingCheck.token.startsWith('v1.'));
+    assert.ok(setCookieHeader.includes('HttpOnly'));
+    assert.ok(setCookieHeader.includes('Secure'));
+    assert.equal(setCookieHeader.includes('Max-Age='), false);
+    assert.equal(setCookieHeader.includes('Expires='), false);
+  });
+});
+
 
 
 

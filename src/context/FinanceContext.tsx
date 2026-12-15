@@ -489,7 +489,13 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
         try {
           const res = await apiFetch('/api/workspace', { cache: 'no-store' });
           if (res.status === 401) {
-            handleUnauthorized();
+            // Never abruptly redirect an already-logged-in user to the login page on a background poll or transient 401
+            if (localLedger || workspaceRef.current) {
+              setSyncError(
+                'Server sync paused — your changes remain saved locally. Click Retry to reconnect.'
+              );
+              return true;
+            }
             return false;
           }
           if (!res.ok) {
@@ -590,7 +596,13 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
           });
 
           if (res.status === 401) {
-            handleUnauthorized();
+            // Keep user signed in and preserve queued mutations locally rather than forcing an unexpected logout redirect
+            persistPendingQueueToDevice();
+            updatePendingCounter();
+            setSaveStatus('error');
+            setSyncError(
+              'Unable to verify session with the server right now — your changes are saved locally. Click Retry to sync.'
+            );
             return;
           }
 
@@ -759,6 +771,9 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
         }
         const status = (await res.json()) as AuthStatusResponse;
         ownerUsernameRef.current = status.username;
+        if (status.authenticated && status.token) {
+          tokenRef.current = status.token;
+        }
         setAuthStatus(status);
         if (status.authenticated) {
           const wsLoaded = await fetchWorkspace(true, true);
@@ -906,7 +921,14 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
         });
 
         if (res.status === 401) {
-          handleUnauthorized();
+          // Never force logout from a background sync stream — back off gracefully and retry later
+          if (!cancelled) {
+            const delay = Math.max(backoffMs, 15_000);
+            backoffMs = Math.min(delay * 2, 60_000);
+            reconnectTimer = window.setTimeout(() => {
+              void connectStream();
+            }, delay);
+          }
           return;
         }
 
@@ -947,11 +969,9 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
         }
 
         if (isServerlessSync && !cancelled) {
-          const pollDelayMs = document.visibilityState === 'visible' ? 5_000 : 30_000;
+          // Single sequential poll (never dual parallel requests) to keep Vercel serverless sessions stable
+          const pollDelayMs = document.visibilityState === 'visible' ? 15_000 : 60_000;
           reconnectTimer = window.setTimeout(() => {
-            if (document.visibilityState === 'visible') {
-              void fetchWorkspace(false, false).catch(() => undefined);
-            }
             void connectStream();
           }, pollDelayMs);
           return;
@@ -964,11 +984,25 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
         reconnectTimer = window.setTimeout(() => {
           void connectStream();
         }, backoffMs);
-        backoffMs = Math.min(backoffMs * 2, 15_000);
+        backoffMs = Math.min(backoffMs * 2, 30_000);
       }
     };
 
     void connectStream();
+
+    // Silent sliding-session keepalive every 10 minutes while active (never logs out on transient errors)
+    const keepaliveTimer = window.setInterval(() => {
+      if (cancelled || document.visibilityState !== 'visible') return;
+      void apiFetch('/api/auth/status', { cache: 'no-store' })
+        .then(async (res) => {
+          if (!res.ok) return;
+          const status = (await res.json()) as AuthStatusResponse;
+          if (status.authenticated && status.token) {
+            tokenRef.current = status.token;
+          }
+        })
+        .catch(() => undefined);
+    }, 10 * 60 * 1000);
 
     const handleVisibilityOrFocus = () => {
       if (document.visibilityState === 'visible') {
@@ -989,11 +1023,12 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
       unsubscribeLocalTabs();
       currentController?.abort();
       if (reconnectTimer !== null) window.clearTimeout(reconnectTimer);
+      window.clearInterval(keepaliveTimer);
       window.removeEventListener('focus', handleVisibilityOrFocus);
       document.removeEventListener('visibilitychange', handleVisibilityOrFocus);
       window.removeEventListener('online', handleOnline);
     };
-  }, [apiFetch, authStatus?.authenticated, fetchWorkspace, flushMutationQueue, handleUnauthorized]);
+  }, [apiFetch, authStatus?.authenticated, fetchWorkspace, flushMutationQueue]);
 
   // Clean up retry timer on unmount
   useEffect(() => {
@@ -1726,7 +1761,10 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
           }),
         });
         if (res.status === 401) {
-          handleUnauthorized();
+          setSaveStatus('error');
+          setSyncError(
+            'Unable to verify session with the server right now. Click Retry to save your import.'
+          );
           return false;
         }
         if (!res.ok) {
@@ -1769,7 +1807,8 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
       persistPendingQueueToDevice();
       const res = await apiFetch('/api/workspace/clear', { method: 'POST' });
       if (res.status === 401) {
-        handleUnauthorized();
+        setSaveStatus('error');
+        setSyncError('Unable to verify session with the server right now. Please retry.');
         return;
       }
       if (!res.ok) {
@@ -1803,8 +1842,10 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
           body: body !== undefined ? JSON.stringify(body) : undefined,
         });
         if (res.status === 401) {
-          handleUnauthorized();
-          return { ok: false, error: 'Session expired. Please sign in again.' };
+          const errMsg = 'Unable to verify session with the server right now. Please retry.';
+          setSaveStatus('error');
+          setSyncError(errMsg);
+          return { ok: false, error: errMsg };
         }
         const data = (await res.json()) as WorkspaceApiPayload & {
           loan?: LoanRecord;
@@ -1890,8 +1931,10 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
           body: body !== undefined ? JSON.stringify(body) : undefined,
         });
         if (res.status === 401) {
-          handleUnauthorized();
-          return { ok: false, error: 'Session expired. Please sign in again.' };
+          const errMsg = 'Unable to verify session with the server right now. Please retry.';
+          setSaveStatus('error');
+          setSyncError(errMsg);
+          return { ok: false, error: errMsg };
         }
         const data = (await res.json()) as WorkspaceApiPayload & {
           record?: SalaryRecord;

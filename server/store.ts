@@ -61,6 +61,7 @@ export interface DatabaseState {
   users: StoredUserAccount[];
   sessions: StoredSession[];
   revokedSessions?: RevokedSessionEntry[];
+  sessionSigningKey?: string;
   // Primary/default workspace (used for legacy 'charan' account & unit tests)
   workspace: WorkspaceData;
   revision: number;
@@ -267,11 +268,16 @@ function parseDatabaseStateFromRaw(raw: string): DatabaseState | null {
             Number.isFinite((item as RevokedSessionEntry).expiresAt)
         )
       : [];
+    const sessionSigningKey =
+      typeof parsed.sessionSigningKey === 'string' && /^[a-f0-9]{64}$/i.test(parsed.sessionSigningKey)
+        ? parsed.sessionSigningKey
+        : undefined;
     return {
       owner: parsed.owner ?? null,
       users: sanitizeUsers(parsed.users),
       sessions: Array.isArray(parsed.sessions) ? parsed.sessions : [],
       revokedSessions,
+      sessionSigningKey,
       workspace: validWs,
       revision,
       updatedAt,
