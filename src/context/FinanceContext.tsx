@@ -174,6 +174,7 @@ interface WorkspaceApiPayload {
   workspace: WorkspaceData;
   revision?: number;
   updatedAt?: string;
+  duplicate?: boolean;
 }
 
 interface FinanceContextValue {
@@ -588,7 +589,27 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
           const data = (await res.json()) as WorkspaceApiPayload;
           pendingQueueRef.current.shift();
           persistPendingQueueToDevice();
-          applyServerSnapshot(data);
+          if (
+            !data.duplicate &&
+            revisionRef.current > 0 &&
+            typeof data.revision === 'number' &&
+            data.revision <= revisionRef.current &&
+            workspaceRef.current
+          ) {
+            const recovered = mergeWorkspaces(data.workspace, workspaceRef.current);
+            const pushed = await pushRecoveredWorkspaceToServer(recovered);
+            if (pushed) {
+              applyServerSnapshot(pushed, true);
+            } else {
+              const nowIso = new Date().toISOString();
+              workspaceRef.current = recovered;
+              setWorkspace(recovered);
+              setLastSyncedAt(nowIso);
+              persistLocalSnapshot(recovered, revisionRef.current + 1, nowIso);
+            }
+          } else {
+            applyServerSnapshot(data);
+          }
           if (pendingQueueRef.current.length === 0) {
             setSyncError(null);
           }
@@ -610,7 +631,15 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
     });
 
     return flushingPromiseRef.current;
-  }, [apiFetch, applyServerSnapshot, fetchWorkspace, handleUnauthorized, persistPendingQueueToDevice]);
+  }, [
+    apiFetch,
+    applyServerSnapshot,
+    fetchWorkspace,
+    handleUnauthorized,
+    persistLocalSnapshot,
+    persistPendingQueueToDevice,
+    pushRecoveredWorkspaceToServer,
+  ]);
 
   const enqueueMutation = useCallback(
     (
