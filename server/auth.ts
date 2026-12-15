@@ -24,6 +24,77 @@ interface RateEntry {
 
 const loginRateMap = new Map<string, RateEntry>();
 
+let ephemeralSigningKey: Buffer | null = null;
+const revokedSignedTokens = new Map<string, number>();
+
+function getSessionSigningKey(): Buffer {
+  const configured = (process.env.SESSION_SECRET ?? '').trim();
+  if (configured.length > 0) {
+    return crypto.createHash('sha256').update(configured).digest();
+  }
+  if (!ephemeralSigningKey) {
+    ephemeralSigningKey = crypto.randomBytes(32);
+  }
+  return ephemeralSigningKey;
+}
+
+function signSessionToken(username: string, expiresAt: number): string {
+  const payload = JSON.stringify({
+    u: username,
+    exp: expiresAt,
+    jti: crypto.randomBytes(16).toString('hex'),
+  });
+  const payloadB64 = Buffer.from(payload, 'utf8').toString('base64url');
+  const sigB64 = crypto
+    .createHmac('sha256', getSessionSigningKey())
+    .update(payloadB64)
+    .digest('base64url');
+  return `v1.${payloadB64}.${sigB64}`;
+}
+
+function verifySignedSessionToken(token: string): { username: string; expiresAt: number } | null {
+  if (!token.startsWith('v1.')) return null;
+  const parts = token.split('.');
+  if (parts.length !== 3) return null;
+  const [, payloadB64, sigB64] = parts;
+  if (!payloadB64 || !sigB64) return null;
+  try {
+    const expectedSig = crypto
+      .createHmac('sha256', getSessionSigningKey())
+      .update(payloadB64)
+      .digest();
+    const providedSig = Buffer.from(sigB64, 'base64url');
+    if (expectedSig.length !== providedSig.length) return null;
+    if (!crypto.timingSafeEqual(expectedSig, providedSig)) return null;
+
+    const decoded = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8')) as {
+      u?: unknown;
+      exp?: unknown;
+    };
+    if (
+      typeof decoded.u !== 'string' ||
+      decoded.u.trim().length === 0 ||
+      typeof decoded.exp !== 'number' ||
+      !Number.isFinite(decoded.exp) ||
+      decoded.exp <= Date.now()
+    ) {
+      return null;
+    }
+    return { username: decoded.u, expiresAt: decoded.exp };
+  } catch {
+    return null;
+  }
+}
+
+function pruneRevokedSignedTokens(): void {
+  const now = Date.now();
+  for (const [hash, exp] of revokedSignedTokens.entries()) {
+    if (exp <= now) {
+      revokedSignedTokens.delete(hash);
+    }
+  }
+}
+
 // Pre-hashed default owner credential (salted scrypt digest only; plaintext password is never stored in code)
 const CONFIGURED_OWNER_HASH = {
   username: 'charan',
@@ -676,12 +747,13 @@ export function updateUserRecoverySettings(
 export function createSession(username: string): string {
   const db = readDb();
   pruneExpiredSessions(db);
-  const token = crypto.randomBytes(32).toString('hex');
+  const expiresAt = Date.now() + SESSION_TTL_MS;
+  const token = signSessionToken(username, expiresAt);
   const tokenHash = sha256Hex(token);
   db.sessions.push({
     tokenHash,
     username,
-    expiresAt: Date.now() + SESSION_TTL_MS,
+    expiresAt,
   });
 
   // Cap concurrent sessions per user
@@ -703,6 +775,8 @@ export function revokeSession(token: string | null): void {
   if (!token) return;
   const db = readDb();
   const targetHash = sha256Hex(token);
+  pruneRevokedSignedTokens();
+  revokedSignedTokens.set(targetHash, Date.now() + SESSION_TTL_MS);
   db.sessions = db.sessions.filter((s) => s.tokenHash !== targetHash);
   writeDb(db);
 }
@@ -711,8 +785,16 @@ export function revokeAllSessions(username?: string): void {
   const db = readDb();
   if (username) {
     const target = username.toLowerCase();
+    for (const s of db.sessions) {
+      if (s.username.toLowerCase() === target) {
+        revokedSignedTokens.set(s.tokenHash, s.expiresAt);
+      }
+    }
     db.sessions = db.sessions.filter((s) => s.username.toLowerCase() !== target);
   } else {
+    for (const s of db.sessions) {
+      revokedSignedTokens.set(s.tokenHash, s.expiresAt);
+    }
     db.sessions = [];
   }
   writeDb(db);
@@ -785,17 +867,31 @@ export function clearSessionCookie(req: Request, res: Response): void {
 export function getAuthenticatedSession(req: Request): { username: string; token: string } | null {
   const token = extractSessionToken(req);
   if (!token) return null;
+  const tokenHash = sha256Hex(token);
+  pruneRevokedSignedTokens();
+  if (revokedSignedTokens.has(tokenHash)) {
+    return null;
+  }
+
   const db = readDb();
   pruneExpiredSessions(db);
   const now = Date.now();
-  const tokenHash = sha256Hex(token);
   const match = db.sessions.find((s) => s.tokenHash === tokenHash && s.expiresAt > now);
-  if (!match) return null;
-  if (match.expiresAt - now < SESSION_SLIDING_WINDOW_MS) {
-    match.expiresAt = now + SESSION_TTL_MS;
-    writeDb(db);
+  if (match) {
+    if (match.expiresAt - now < SESSION_SLIDING_WINDOW_MS) {
+      match.expiresAt = now + SESSION_TTL_MS;
+      writeDb(db);
+    }
+    return { username: match.username, token };
   }
-  return { username: match.username, token };
+
+  // Stateless HMAC-SHA256 verification for serverless cold-start instances (e.g. Vercel)
+  const verified = verifySignedSessionToken(token);
+  if (verified) {
+    return { username: verified.username, token };
+  }
+
+  return null;
 }
 
 function isSameOriginHost(req: Request): boolean {
@@ -804,13 +900,19 @@ function isSameOriginHost(req: Request): boolean {
   if (origin === 'null') return false;
   try {
     const originHost = new URL(origin).host.toLowerCase();
+    const candidates = new Set<string>();
     const forwardedHost = req.headers['x-forwarded-host'];
-    const expectedRaw =
-      typeof forwardedHost === 'string' && forwardedHost.trim()
-        ? forwardedHost.split(',')[0].trim()
-        : req.headers.host ?? '';
-    if (!expectedRaw) return true;
-    return originHost === expectedRaw.toLowerCase();
+    if (typeof forwardedHost === 'string' && forwardedHost.trim()) {
+      for (const h of forwardedHost.split(',')) {
+        const clean = h.trim().toLowerCase();
+        if (clean) candidates.add(clean);
+      }
+    }
+    if (typeof req.headers.host === 'string' && req.headers.host.trim()) {
+      candidates.add(req.headers.host.trim().toLowerCase());
+    }
+    if (candidates.size === 0) return true;
+    return candidates.has(originHost);
   } catch {
     return false;
   }

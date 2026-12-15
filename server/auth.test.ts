@@ -5,11 +5,14 @@ import os from 'node:os';
 import path from 'node:path';
 import {
   changeUserPassword,
+  createSession,
   extractSessionToken,
+  getAuthenticatedSession,
   getRecoveryOptionsForUsername,
   registerUserAccount,
   requireCsrfHeader,
   resetUserPassword,
+  revokeSession,
   updateUserRecoverySettings,
   verifyOwnerLogin,
 } from './auth.ts';
@@ -251,5 +254,57 @@ test('extractSessionToken tolerates malformed third-party cookies and requireCsr
   });
   assert.equal(missingHeader.calledNext, false);
   assert.equal(missingHeader.statusCode, 403);
+
+  const vercelCustomDomain = runCsrf({
+    host: 'alder.customdomain.com',
+    'x-forwarded-host': 'alder-app.vercel.app',
+    origin: 'https://alder.customdomain.com',
+    'x-requested-with': 'AlderApp',
+  });
+  assert.equal(vercelCustomDomain.calledNext, true);
 });
+
+test('signed session tokens remain valid across serverless cold starts, reject tampering, and honor revocation', () => {
+  const prevSecret = process.env.SESSION_SECRET;
+  process.env.SESSION_SECRET = 'test-serverless-hmac-signing-secret-key';
+  try {
+    let issuedToken = '';
+    withIsolatedDb(() => {
+      issuedToken = createSession('charan');
+      assert.ok(issuedToken.startsWith('v1.'));
+    });
+
+    // Simulate a completely separate serverless container with an empty /tmp database
+    withIsolatedDb(() => {
+      const req = {
+        headers: {
+          authorization: `Bearer ${issuedToken}`,
+        },
+      } as Parameters<typeof getAuthenticatedSession>[0];
+
+      const session = getAuthenticatedSession(req);
+      assert.ok(session);
+      assert.equal(session?.username, 'charan');
+
+      // Tampering with signature must fail
+      const tamperedReq = {
+        headers: {
+          authorization: `Bearer ${issuedToken.slice(0, -4)}AAAA`,
+        },
+      } as Parameters<typeof getAuthenticatedSession>[0];
+      assert.equal(getAuthenticatedSession(tamperedReq), null);
+
+      // Revoking the session invalidates it immediately
+      revokeSession(issuedToken);
+      assert.equal(getAuthenticatedSession(req), null);
+    });
+  } finally {
+    if (prevSecret === undefined) {
+      delete process.env.SESSION_SECRET;
+    } else {
+      process.env.SESSION_SECRET = prevSecret;
+    }
+  }
+});
+
 

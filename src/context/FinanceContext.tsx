@@ -758,6 +758,8 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
           throw new Error('Sync stream unavailable');
         }
 
+        const isServerlessSync = res.headers.get('X-Sync-Mode') === 'serverless';
+
         backoffMs = 1000;
         const reader = res.body.getReader();
         const decoder = new TextDecoder();
@@ -786,6 +788,14 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
               handleRemoteSignal(dataLines.join('\n'), eventType);
             }
           }
+        }
+
+        if (isServerlessSync && !cancelled) {
+          reconnectTimer = window.setTimeout(() => {
+            void fetchWorkspace(false, false).catch(() => undefined);
+            void connectStream();
+          }, 30_000);
+          return;
         }
       } catch {
         // Stream disconnected or aborted — reconnect below if still active

@@ -85,11 +85,16 @@ function isDirWritable(dir: string): boolean {
 function resolveDataDir(): string {
   const configured = (process.env.ALDER_DATA_DIR ?? '').trim();
   if (configured) {
-    return path.resolve(configured);
+    const resolvedConfigured = path.resolve(configured);
+    if (isDirWritable(resolvedConfigured)) {
+      return resolvedConfigured;
+    }
   }
-  const preferred = path.resolve(process.cwd(), 'data');
-  if (isDirWritable(preferred)) {
-    return preferred;
+  if (!process.env.VERCEL) {
+    const preferred = path.resolve(process.cwd(), 'data');
+    if (isDirWritable(preferred)) {
+      return preferred;
+    }
   }
   if (!resolvedFallbackDir) {
     resolvedFallbackDir = path.resolve(os.tmpdir(), 'alder-data');
