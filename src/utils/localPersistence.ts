@@ -278,12 +278,17 @@ export function reconcileLocalAndServerState(params: {
 // ── Browser IndexedDB + localStorage Persistence Adapter ────────────────────
 
 function openLedgerDb(): Promise<IDBDatabase | null> {
-  if (typeof window === 'undefined' || typeof window.indexedDB === 'undefined') {
+  if (typeof window === 'undefined') {
     return Promise.resolve(null);
   }
   return new Promise((resolve) => {
     try {
-      const req = window.indexedDB.open(IDB_DB_NAME, IDB_VERSION);
+      const idb = window.indexedDB;
+      if (!idb) {
+        resolve(null);
+        return;
+      }
+      const req = idb.open(IDB_DB_NAME, IDB_VERSION);
       req.onupgradeneeded = () => {
         const db = req.result;
         if (!db.objectStoreNames.contains(IDB_STORE_NAME)) {
@@ -546,10 +551,10 @@ export function subscribeLocalTabSync(
  * IndexedDB financial records durably without background eviction.
  */
 export async function requestBrowserPersistentStorage(): Promise<boolean> {
-  if (typeof navigator === 'undefined' || !navigator.storage?.persist) {
-    return false;
-  }
   try {
+    if (typeof navigator === 'undefined' || !navigator.storage?.persist) {
+      return false;
+    }
     const already = await navigator.storage.persisted?.();
     if (already) return true;
     return await navigator.storage.persist();

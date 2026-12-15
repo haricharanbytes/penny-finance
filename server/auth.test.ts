@@ -5,8 +5,10 @@ import os from 'node:os';
 import path from 'node:path';
 import {
   changeUserPassword,
+  extractSessionToken,
   getRecoveryOptionsForUsername,
   registerUserAccount,
+  requireCsrfHeader,
   resetUserPassword,
   updateUserRecoverySettings,
   verifyOwnerLogin,
@@ -187,3 +189,67 @@ test('supports password change and recovery setup for existing account and isola
     assert.equal(betaSlot.workspace.transactions.length, 0);
   });
 });
+
+test('extractSessionToken tolerates malformed third-party cookies and requireCsrfHeader enforces same-origin host', () => {
+  const validToken = 'a'.repeat(48);
+  const reqWithBadCookie = {
+    headers: {
+      cookie: `broken=%E0%A4%A; alder_sid=${validToken}`,
+    },
+  } as Parameters<typeof extractSessionToken>[0];
+  assert.equal(extractSessionToken(reqWithBadCookie), validToken);
+
+  const runCsrf = (headers: Record<string, string>) => {
+    let statusCode = 200;
+    let body: unknown = null;
+    let calledNext = false;
+    const req = { method: 'POST', headers } as Parameters<typeof requireCsrfHeader>[0];
+    const res = {
+      status(code: number) {
+        statusCode = code;
+        return this;
+      },
+      json(payload: unknown) {
+        body = payload;
+        return this;
+      },
+    } as unknown as Parameters<typeof requireCsrfHeader>[1];
+    requireCsrfHeader(req, res, () => {
+      calledNext = true;
+    });
+    return { statusCode, body, calledNext };
+  };
+
+  assert.equal(
+    runCsrf({
+      host: 'alder.example',
+      origin: 'https://alder.example',
+      'x-requested-with': 'AlderApp',
+    }).calledNext,
+    true
+  );
+
+  const crossOrigin = runCsrf({
+    host: 'alder.example',
+    origin: 'https://evil.example',
+    'x-requested-with': 'AlderApp',
+  });
+  assert.equal(crossOrigin.calledNext, false);
+  assert.equal(crossOrigin.statusCode, 403);
+
+  const nullOrigin = runCsrf({
+    host: 'alder.example',
+    origin: 'null',
+    'x-requested-with': 'AlderApp',
+  });
+  assert.equal(nullOrigin.calledNext, false);
+  assert.equal(nullOrigin.statusCode, 403);
+
+  const missingHeader = runCsrf({
+    host: 'alder.example',
+    origin: 'https://alder.example',
+  });
+  assert.equal(missingHeader.calledNext, false);
+  assert.equal(missingHeader.statusCode, 403);
+});
+

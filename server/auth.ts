@@ -726,7 +726,12 @@ function parseCookieHeader(cookieHeader: string | undefined): Record<string, str
     if (eq === -1) continue;
     const k = part.slice(0, eq).trim();
     const v = part.slice(eq + 1).trim();
-    if (k) out[k] = decodeURIComponent(v);
+    if (!k) continue;
+    try {
+      out[k] = decodeURIComponent(v);
+    } catch {
+      out[k] = v;
+    }
   }
   return out;
 }
@@ -793,9 +798,27 @@ export function getAuthenticatedSession(req: Request): { username: string; token
   return { username: match.username, token };
 }
 
+function isSameOriginHost(req: Request): boolean {
+  const origin = req.headers.origin;
+  if (typeof origin !== 'string' || !origin) return true;
+  if (origin === 'null') return false;
+  try {
+    const originHost = new URL(origin).host.toLowerCase();
+    const forwardedHost = req.headers['x-forwarded-host'];
+    const expectedRaw =
+      typeof forwardedHost === 'string' && forwardedHost.trim()
+        ? forwardedHost.split(',')[0].trim()
+        : req.headers.host ?? '';
+    if (!expectedRaw) return true;
+    return originHost === expectedRaw.toLowerCase();
+  } catch {
+    return false;
+  }
+}
+
 export function requireCsrfHeader(req: Request, res: Response, next: NextFunction): void {
   if (['POST', 'PUT', 'PATCH', 'DELETE'].includes(req.method.toUpperCase())) {
-    if (req.headers['x-requested-with'] !== 'AlderApp') {
+    if (req.headers['x-requested-with'] !== 'AlderApp' || !isSameOriginHost(req)) {
       res.status(403).json({ error: 'Invalid request origin header.' });
       return;
     }

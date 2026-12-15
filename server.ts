@@ -58,17 +58,55 @@ const PORT = Number(process.env.PORT) || 3000;
 
 async function startServer() {
   const app = express();
+  app.disable('x-powered-by');
   app.set('trust proxy', 1);
 
-  // Baseline security headers (avoid X-Frame-Options so iframe preview works)
-  app.use((_req, res, next) => {
+  const isProd = process.env.NODE_ENV === 'production';
+
+  // Baseline security headers (avoid X-Frame-Options so embedded web portals & iframe previews open cleanly)
+  app.use((req, res, next) => {
     res.setHeader('X-Content-Type-Options', 'nosniff');
-    res.setHeader('Referrer-Policy', 'same-origin');
-    res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=(), payment=()');
+    res.setHeader('X-Permitted-Cross-Domain-Policies', 'none');
+
+    const proto = req.headers['x-forwarded-proto'];
+    const isHttps =
+      req.secure ||
+      (typeof proto === 'string' && proto.split(',')[0].trim().toLowerCase() === 'https');
+    if (isHttps) {
+      res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
+    }
+
+    if (req.path.startsWith('/api/')) {
+      res.setHeader('Cache-Control', 'no-store');
+    }
+
+    if (isProd) {
+      res.setHeader(
+        'Content-Security-Policy',
+        [
+          "default-src 'self'",
+          "script-src 'self'",
+          "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
+          "font-src 'self' https://fonts.gstatic.com data:",
+          "img-src 'self' data: blob:",
+          "connect-src 'self'",
+          "object-src 'none'",
+          "base-uri 'self'",
+          "form-action 'self'",
+        ].join('; ')
+      );
+    }
+
     next();
   });
 
   app.use(express.json({ limit: '2mb' }));
+
+  app.get('/api/health', (_req, res) => {
+    res.json({ ok: true });
+  });
 
   const extractClientId = (req: express.Request): string | undefined => {
     const raw = req.headers['x-alder-client-id'];
@@ -686,12 +724,28 @@ async function startServer() {
     }
   });
 
-  // Ensure any unhandled /api/* error returns structured JSON rather than HTML
-  app.use('/api', (err: unknown, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
-    const message = err instanceof Error ? err.message : 'Unexpected server error.';
-    if (!res.headersSent) {
-      res.status(500).json({ error: message });
+  // Return structured JSON 404 for unknown /api/* routes instead of SPA HTML
+  app.use('/api', (_req, res) => {
+    res.status(404).json({ error: 'API endpoint not found.' });
+  });
+
+  // Ensure any unhandled /api/* error returns structured JSON without leaking internal details
+  app.use((err: unknown, req: express.Request, res: express.Response, next: express.NextFunction) => {
+    if (!req.path.startsWith('/api')) {
+      next(err);
+      return;
     }
+    if (res.headersSent) return;
+    const errObj = err as { status?: number; type?: string } | null;
+    if (errObj?.type === 'entity.parse.failed' || errObj?.status === 400) {
+      res.status(400).json({ error: 'Invalid JSON request body.' });
+      return;
+    }
+    if (errObj?.type === 'entity.too.large' || errObj?.status === 413) {
+      res.status(413).json({ error: 'Request payload is too large.' });
+      return;
+    }
+    res.status(500).json({ error: 'Unexpected server error.' });
   });
 
   // ── Frontend Asset Serving (Vite Dev Middleware / Prod Static) ──────────
